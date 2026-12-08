@@ -47,6 +47,7 @@ function Button({
   disabled,
   active,
   label,
+  alwaysLabel,
 }: {
   icon: LucideIcon;
   title: string;
@@ -54,6 +55,8 @@ function Button({
   disabled?: boolean;
   active?: boolean;
   label?: string;
+  /** Подпись видна и в окне средней ширины, а не только в широком. */
+  alwaysLabel?: boolean;
 }) {
   return (
     <button
@@ -65,7 +68,7 @@ function Button({
       }`}
     >
       <Icon size={18} strokeWidth={1.75} />
-      {label && <span className="hidden xl:inline">{label}</span>}
+      {label && <span className={alwaysLabel ? "hidden whitespace-nowrap lg:inline" : "hidden xl:inline"}>{label}</span>}
     </button>
   );
 }
@@ -131,6 +134,9 @@ export function Toolbar() {
             key={t}
             icon={icon}
             title={TOOL_NAMES[t]}
+            // Правку текста ищут первой — её подпись видна и в окне средней ширины.
+            label={t === "edit" ? TOOL_NAMES[t] : undefined}
+            alwaysLabel={t === "edit"}
             active={tool === t}
             disabled={!open}
             onClick={() => set({ tool: t, selectedAnnot: null, editing: null })}

@@ -54,7 +54,7 @@ function useWindow() {
   const file = useStore((s) => s.file);
   const modified = useStore((s) => s.doc?.modified ?? false);
   useEffect(() => {
-    platform.setTitle(file ? `${modified ? "● " : ""}${file.name} — PDF Free Reader` : "PDF Free Reader");
+    platform.setTitle(file ? `${modified ? "● " : ""}${file.name} — PDF Free Editor` : "PDF Free Editor");
   }, [file, modified]);
 
   useEffect(() => {

@@ -84,7 +84,12 @@ export function PageOverlay({ index, info, pageKey, scale }: Props) {
       }
       case "edit": {
         const line = lineAt(p);
-        if (!line) return;
+        if (!line) {
+          if (lines.length === 0) {
+            toast("На этой странице нет текста, который можно править. Если это скан — сначала нажмите «Распознать».", "info");
+          }
+          return;
+        }
         if (!line.horizontal) {
           toast("Эту строку нельзя изменить: текст повёрнут или вертикальный.", "info");
           return;

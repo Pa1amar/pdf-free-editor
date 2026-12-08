@@ -58,7 +58,7 @@ export interface Platform {
   onFileDrop(handler: (file: OpenedFile) => void): void;
 }
 
-const APP = "PDF Free Reader";
+const APP = "PDF Free Editor";
 
 function baseName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;

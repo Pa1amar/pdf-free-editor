@@ -78,10 +78,10 @@ for (const c of components) {
 }
 
 const lines = [
-  `${"PDF Free Reader"} ${pkg.version} — сторонние компоненты и их лицензии`,
+  `${"PDF Free Editor"} ${pkg.version} — сторонние компоненты и их лицензии`,
   "",
   "Программа распространяется по лицензии AGPL-3.0-or-later (файл LICENSE в репозитории).",
-  "Исходный код: https://github.com/Pa1amar/pdf-free-reader",
+  "Исходный код: https://github.com/Pa1amar/pdf-free-editor",
   "",
   "MuPDF (Artifex Software) включает сторонние библиотеки, в том числе FreeType, Little CMS,",
   "OpenJPEG, jbig2dec, zlib, Brotli и Gumbo. Portions of this software are copyright",

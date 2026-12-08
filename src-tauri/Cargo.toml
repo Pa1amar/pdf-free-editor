@@ -1,7 +1,7 @@
 [package]
-name = "pdf-free-reader"
-version = "0.1.0"
-description = "PDF Free Reader — редактор PDF с распознаванием сканов"
+name = "pdf-free-editor"
+version = "0.1.1"
+description = "PDF Free Editor — редактор PDF с распознаванием сканов"
 license = "AGPL-3.0-or-later"
 edition = "2021"
 

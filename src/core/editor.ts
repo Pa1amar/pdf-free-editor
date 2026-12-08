@@ -5,12 +5,14 @@ import {
   insertImage,
   insertText,
   removeOcrLayer,
+  systemFontEncoder,
   WORD_HEIGHT_EM,
 } from "./content";
+import { docFontEncoder, findDocFonts, traitsFromName, type TextEncoder } from "./doc-fonts";
 import { DEFAULT_TEXT_FONT, fontCandidates, type FontProvider } from "./fonts";
 import { fitRect } from "./geometry";
 import { analyzePage, renderForOcr, toHiddenLines } from "./ocr";
-import { extractLines, redactLine } from "./text-edit";
+import { extractLines, redactLine, type LineData } from "./text-edit";
 import {
   EditorError,
   PasswordRequiredError,
@@ -375,7 +377,7 @@ export class PdfEditor {
     const font = await this.loadFont([DEFAULT_TEXT_FONT]);
     this.op("Текст", (doc) => {
       const page = this.loadPage(pageIndex);
-      insertText(doc, page, font.font, this.fontRef(doc, font.file, font.font), text, at, size, color);
+      insertText(doc, page, this.fontRef(doc, font.file, font.font), systemFontEncoder(font.font), text, at, size, color);
       page.destroy();
     });
   }
@@ -405,33 +407,96 @@ export class PdfEditor {
     }
   }
 
-  /** Заменить строку lineId (из последнего textLines) новым текстом; пустой текст удаляет строку. */
+  /**
+   * Заменить строку lineId (из последнего textLines) новым текстом; пустой текст удаляет строку.
+   * Текст пишется шрифтом самого документа, если в нём есть все символы; иначе — похожим шрифтом Windows.
+   */
   async replaceLine(pageIndex: number, lineId: number, newText: string): Promise<void> {
     const before = this.findLine(pageIndex, lineId);
     if (!before.horizontal) {
       throw new EditorError("Эту строку нельзя изменить: текст повёрнут или вертикальный.");
     }
-    const candidates = before.hidden ? [DEFAULT_TEXT_FONT] : fontCandidates(before.fontName, before.flags);
-    const font = newText.trim() ? await this.loadFont(candidates) : null;
+    const wanted = newText.trim() !== "";
+    const own = wanted && !before.hidden && this.withPage(pageIndex, (page) => this.ownFont(page, pageIndex, before, newText) !== null);
+    const system = wanted && !own ? await this.loadFont(this.replacementFonts(pageIndex, before)) : null;
+
     this.op(before.hidden ? "Исправление распознанного текста" : "Правка текста", (doc) => {
       const line = this.findLine(pageIndex, lineId);
       if (line.text !== before.text) throw new EditorError("Строка изменилась, попробуйте ещё раз.");
       const page = this.loadPage(pageIndex);
+      // Шрифт ищется до удаления строки: удаление может убрать его из ресурсов страницы.
+      const docFont = own ? this.ownFont(page, pageIndex, line, newText) : null;
+      if (own && !docFont) throw new EditorError("Строка изменилась, попробуйте ещё раз.");
       redactLine(page, line);
-      if (font) {
-        const ref = this.fontRef(doc, font.file, font.font);
+      if (docFont) {
+        insertText(doc, page, docFont.ref, docFont.encode, newText, line.origin, line.size, line.color);
+      } else if (system) {
+        const ref = this.fontRef(doc, system.file, system.font);
         if (line.hidden) {
           // Скан не меняется: заменяем только невидимый текст на том же месте и той же ширины.
           const [x0, , x1] = line.bbox;
           const [, baseline] = line.origin;
           const rect: Rect = [x0, baseline - line.size * WORD_HEIGHT_EM, x1, baseline];
-          insertHiddenText(doc, page, font.font, ref, [[{ text: newText.trim(), rect }]]);
+          insertHiddenText(doc, page, system.font, ref, [[{ text: newText.trim(), rect }]]);
         } else {
-          insertText(doc, page, font.font, ref, newText, line.origin, line.size, line.color);
+          insertText(doc, page, ref, systemFontEncoder(system.font), newText, line.origin, line.size, line.color);
         }
       }
       page.destroy();
     });
+  }
+
+  /**
+   * Шрифт документа, которым строку можно написать текстом text целиком. Годятся только символы,
+   * которые этим шрифтом уже напечатаны в документе: в урезанном шрифте таблица ToUnicode
+   * может перечислять и выброшенные глифы, а напечатанные глифы в нём точно есть.
+   */
+  private ownFont(
+    page: mupdf.PDFPage,
+    pageIndex: number,
+    line: TextLine,
+    text: string,
+  ): { ref: mupdf.PDFObject; encode: TextEncoder } | null {
+    const fonts = findDocFonts(page, line.fontName).filter((f) => f.codes);
+    if (fonts.length === 0) return null;
+    const used = this.printedChars(pageIndex, line.fontName, new Set([...text].filter((ch) => !/\s/.test(ch))));
+    for (const font of fonts) {
+      const codes = new Map([...font.codes!].filter(([ch]) => used.has(ch)));
+      const encode = docFontEncoder(codes, text);
+      if (encode) return { ref: font.ref, encode };
+    }
+    return null;
+  }
+
+  /** Символы, напечатанные шрифтом fontName: сначала на странице pageIndex, затем на остальных, пока не найдены все needed. */
+  private printedChars(pageIndex: number, fontName: string, needed: Set<string>): Set<string> {
+    const found = new Set<string>();
+    const count = this.requireDoc().countPages();
+    const order = [pageIndex, ...Array.from({ length: count }, (_, i) => i).filter((i) => i !== pageIndex)];
+    for (const i of order) {
+      this.withPage(i, (page) => {
+        const stext = page.toStructuredText("preserve-whitespace");
+        try {
+          stext.walk({
+            onChar(c, _origin, font) {
+              if (font.getName() === fontName) found.add(c);
+            },
+          });
+        } finally {
+          stext.destroy();
+        }
+      });
+      if ([...needed].every((ch) => found.has(ch))) break;
+    }
+    return found;
+  }
+
+  /** Шрифты Windows на замену шрифту строки, по похожести. */
+  private replacementFonts(pageIndex: number, line: LineData): string[] {
+    if (line.hidden) return [DEFAULT_TEXT_FONT];
+    const traits = this.withPage(pageIndex, (page) => findDocFonts(page, line.fontName)[0]?.traits);
+    const { serif, mono } = traits ?? traitsFromName(line.fontName);
+    return fontCandidates(line.fontName, { bold: line.flags.bold, italic: line.flags.italic, serif, mono });
   }
 
   /** Текст страницы (видимый и распознанный) для копирования. */
@@ -520,6 +585,15 @@ export class PdfEditor {
       throw new EditorError(`Нет страницы ${index + 1}.`);
     }
     return doc.loadPage(index);
+  }
+
+  private withPage<T>(index: number, fn: (page: mupdf.PDFPage) => T): T {
+    const page = this.loadPage(index);
+    try {
+      return fn(page);
+    } finally {
+      page.destroy();
+    }
   }
 
   private checkPages(pages: number[]): number[] {

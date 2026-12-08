@@ -1,8 +1,8 @@
 {
-  "name": "pdf-free-reader",
+  "name": "pdf-free-editor",
   "private": true,
   "license": "AGPL-3.0-or-later",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "scripts": {
     "dev": "vite",

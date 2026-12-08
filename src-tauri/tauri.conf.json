@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "PDF Free Reader",
-  "version": "0.1.0",
-  "identifier": "com.pdffreereader.app",
+  "productName": "PDF Free Editor",
+  "version": "0.1.1",
+  "identifier": "com.pdffreeeditor.app",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "PDF Free Reader",
+        "title": "PDF Free Editor",
         "width": 1280,
         "height": 860,
         "minWidth": 900,

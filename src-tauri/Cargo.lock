@@ -2202,8 +2202,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "pdf-free-reader"
-version = "0.1.0"
+name = "pdf-free-editor"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",

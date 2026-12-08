@@ -1,4 +1,5 @@
 import * as mupdf from "mupdf";
+import type { TextEncoder } from "./doc-fonts";
 import { normalize, num, transformPoint, transformVector } from "./geometry";
 import type { Point, Rect, RGB } from "./types";
 
@@ -123,16 +124,21 @@ export function measureText(font: mupdf.Font, text: string, size: number): numbe
 
 export const LINE_HEIGHT = 1.2;
 
+/** Кодировщик для шрифта Windows из doc.addFont: шрифт CID с Identity-H, коды — номера глифов, кириллица работает. */
+export function systemFontEncoder(font: mupdf.Font): TextEncoder {
+  return (line) => `[<${encodeText(font, line)}>]`;
+}
+
 /**
- * Вписать текст в страницу. fontRef — результат doc.addFont(font) (CID-шрифт, Identity-H),
- * поэтому коды символов — это номера глифов, и кириллица работает.
+ * Вписать текст в страницу шрифтом fontRef; encode переводит строку в операнд TJ
+ * (systemFontEncoder для шрифта Windows, docFontEncoder для шрифта самого документа).
  * origin — начало базовой линии первой строки; строки разделяются "\n".
  */
 export function insertText(
   doc: mupdf.PDFDocument,
   page: mupdf.PDFPage,
-  font: mupdf.Font,
   fontRef: mupdf.PDFObject,
+  encode: TextEncoder,
   text: string,
   origin: Point,
   size: number,
@@ -149,7 +155,7 @@ export function insertText(
     .map((line, i) => {
       const o = transformPoint([origin[0], origin[1] + i * size * LINE_HEIGHT], m);
       const tm = [x[0], x[1], up[0], up[1], o[0], o[1]].map(num).join(" ");
-      return `${tm} Tm <${encodeText(font, line)}> Tj`;
+      return `${tm} Tm ${encode(line)} TJ`;
     })
     .join("\n");
 

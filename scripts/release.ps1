@@ -16,8 +16,8 @@ try {
 
   $out = Join-Path $root "release"
   New-Item -ItemType Directory -Force $out | Out-Null
-  $exe = Join-Path $out "pdf-free-reader-$version-x64.exe"
-  Copy-Item "$root\src-tauri\target\release\pdf-free-reader.exe" $exe -Force
+  $exe = Join-Path $out "pdf-free-editor-$version-x64.exe"
+  Copy-Item "$root\src-tauri\target\release\pdf-free-editor.exe" $exe -Force
 
   node "$root\scripts\third-party-licenses.mjs" (Join-Path $out "THIRD_PARTY_LICENSES.txt")
   if ($LASTEXITCODE -ne 0) { throw "Не удалось собрать список лицензий." }
