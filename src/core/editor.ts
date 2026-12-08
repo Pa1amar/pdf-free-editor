@@ -1,0 +1,618 @@
+import * as mupdf from "mupdf";
+import {
+  fixSpaceMapping,
+  insertHiddenText,
+  insertImage,
+  insertText,
+  removeOcrLayer,
+  WORD_HEIGHT_EM,
+} from "./content";
+import { DEFAULT_TEXT_FONT, fontCandidates, type FontProvider } from "./fonts";
+import { fitRect } from "./geometry";
+import { analyzePage, renderForOcr, toHiddenLines } from "./ocr";
+import { extractLines, redactLine } from "./text-edit";
+import {
+  EditorError,
+  PasswordRequiredError,
+  WrongPasswordError,
+  type AnnotInfo,
+  type OcrImage,
+  type OcrResult,
+  type PageInfo,
+  type PageKind,
+  type Point,
+  type Rect,
+  type RenderResult,
+  type RGB,
+  type Rotation,
+  type TextLine,
+} from "./types";
+
+const SAVE_OPTIONS = "garbage=compact,compress";
+
+function toBytes(buf: mupdf.Buffer): Uint8Array {
+  const out = buf.asUint8Array().slice();
+  buf.destroy();
+  return out;
+}
+
+/**
+ * Чистка в отдельной копии: сборка мусора и сжатие, при необходимости — урезка
+ * внедрённых шрифтов до использованных глифов. В открытом документе garbage-сборка
+ * перенумеровывает объекты и ломает журнал отмены, поэтому — только в копии.
+ * При сбое возвращает исходные байты.
+ */
+function optimize(bytes: Uint8Array, subset: boolean): Uint8Array {
+  let doc: mupdf.PDFDocument | null = null;
+  try {
+    doc = new mupdf.PDFDocument(bytes);
+    if (subset) doc.subsetFonts();
+    const out = toBytes(doc.saveToBuffer(SAVE_OPTIONS));
+    new mupdf.PDFDocument(out).destroy(); // проверка, что результат открывается
+    return out;
+  } catch {
+    return bytes;
+  } finally {
+    doc?.destroy();
+  }
+}
+
+function parsePdf(bytes: Uint8Array, password?: string): mupdf.PDFDocument {
+  let doc: mupdf.Document;
+  try {
+    doc = mupdf.Document.openDocument(bytes, "application/pdf");
+  } catch {
+    throw new EditorError("Не удалось открыть файл: он повреждён или это не PDF.");
+  }
+  if (doc.needsPassword()) {
+    if (!password) {
+      doc.destroy();
+      throw new PasswordRequiredError();
+    }
+    if (!doc.authenticatePassword(password)) {
+      doc.destroy();
+      throw new WrongPasswordError();
+    }
+  }
+  const pdf = doc.asPDF();
+  if (!pdf) {
+    doc.destroy();
+    throw new EditorError("Это не PDF-файл.");
+  }
+  return pdf;
+}
+
+interface Snapshot {
+  bytes: Uint8Array;
+  /** Номер состояния документа — для отметки «изменён». */
+  id: number;
+  label: string;
+}
+
+const MAX_UNDO_STEPS = 50;
+const MAX_HISTORY_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Отмена — на снимках: перед каждой операцией документ сохраняется в память.
+ * Журнал MuPDF не подходит: любое сохранение открытого документа портит его историю.
+ */
+export class PdfEditor {
+  private doc: mupdf.PDFDocument | null = null;
+  private password: string | undefined;
+  private undoStack: Snapshot[] = [];
+  private redoStack: Snapshot[] = [];
+  private stateId = 0;
+  private savedId = 0;
+  private nextId = 1;
+  private addedFonts = false;
+  private fontObjects = new Map<string, mupdf.Font>();
+  private fontRefs = new Map<string, { ref: mupdf.PDFObject; baseFont: string }>();
+
+  constructor(private readonly fonts: FontProvider) {}
+
+  // ---------- документ ----------
+
+  get isOpen(): boolean {
+    return this.doc !== null;
+  }
+
+  get modified(): boolean {
+    return this.stateId !== this.savedId;
+  }
+
+  open(bytes: Uint8Array, password?: string): void {
+    const pdf = parsePdf(bytes, password);
+    if (pdf.countPages() === 0) {
+      pdf.destroy();
+      throw new EditorError("В файле нет страниц.");
+    }
+    this.close();
+    this.doc = pdf;
+    this.password = password;
+  }
+
+  close(): void {
+    this.doc?.destroy();
+    this.doc = null;
+    this.password = undefined;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.stateId = this.savedId = 0;
+    this.addedFonts = false;
+    this.fontRefs.clear();
+  }
+
+  /** Байты документа для записи в файл. Отметку «изменён» снимает markSaved() — после успешной записи. */
+  save(): Uint8Array {
+    return optimize(this.snapshot(), this.addedFonts);
+  }
+
+  markSaved(): void {
+    this.savedId = this.stateId;
+  }
+
+  pages(): PageInfo[] {
+    const doc = this.requireDoc();
+    const result: PageInfo[] = [];
+    for (let i = 0; i < doc.countPages(); i++) {
+      const page = doc.loadPage(i);
+      const [x0, y0, x1, y1] = page.getBounds();
+      result.push({ width: x1 - x0, height: y1 - y0, rotation: this.rotationOf(page) });
+      page.destroy();
+    }
+    return result;
+  }
+
+  render(pageIndex: number, scale: number): RenderResult {
+    const page = this.loadPage(pageIndex);
+    try {
+      const m = mupdf.Matrix.scale(scale, scale);
+      const b = mupdf.Rect.transform(page.getBounds(), m);
+      const bbox: Rect = [Math.floor(b[0]), Math.floor(b[1]), Math.ceil(b[2]), Math.ceil(b[3])];
+      const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, bbox, true);
+      pix.clear(255);
+      const dev = new mupdf.DrawDevice(m, pix);
+      page.run(dev, mupdf.Matrix.identity);
+      dev.close();
+      dev.destroy();
+      const result = { width: pix.getWidth(), height: pix.getHeight(), pixels: pix.getPixels().slice() };
+      pix.destroy();
+      return result;
+    } finally {
+      page.destroy();
+    }
+  }
+
+  // ---------- отмена ----------
+
+  canUndo(): boolean {
+    return this.undoStack.length > 0;
+  }
+
+  canRedo(): boolean {
+    return this.redoStack.length > 0;
+  }
+
+  /** Название операции, которую отменит undo() (для подсказки). */
+  undoLabel(): string | null {
+    return this.undoStack.at(-1)?.label ?? null;
+  }
+
+  redoLabel(): string | null {
+    return this.redoStack.at(-1)?.label ?? null;
+  }
+
+  undo(): void {
+    const prev = this.undoStack.pop();
+    if (!prev) return;
+    this.redoStack.push({ bytes: this.snapshot(), id: this.stateId, label: prev.label });
+    this.restore(prev);
+  }
+
+  redo(): void {
+    const next = this.redoStack.pop();
+    if (!next) return;
+    this.undoStack.push({ bytes: this.snapshot(), id: this.stateId, label: next.label });
+    this.restore(next);
+  }
+
+  // ---------- страницы ----------
+
+  rotatePages(pages: number[], delta: 90 | -90): void {
+    this.op("Поворот страниц", (doc) => {
+      for (const i of this.checkPages(pages)) {
+        const page = doc.loadPage(i);
+        const rotation = (this.rotationOf(page) + delta + 360) % 360;
+        page.getObject().put("Rotate", rotation);
+        page.destroy();
+      }
+    });
+  }
+
+  deletePages(pages: number[]): void {
+    const list = [...new Set(this.checkPages(pages))].sort((a, b) => b - a);
+    if (list.length >= this.requireDoc().countPages()) {
+      throw new EditorError("Нельзя удалить все страницы документа.");
+    }
+    this.op("Удаление страниц", (doc) => {
+      for (const i of list) doc.deletePage(i);
+    });
+  }
+
+  /** order — новый порядок старых индексов (перестановка всех страниц). */
+  movePages(order: number[]): void {
+    const count = this.requireDoc().countPages();
+    const sorted = [...order].sort((a, b) => a - b);
+    if (order.length !== count || sorted.some((v, i) => v !== i)) {
+      throw new EditorError("Неверный порядок страниц.");
+    }
+    if (order.every((v, i) => v === i)) return;
+    this.op("Перестановка страниц", (doc) => doc.rearrangePages(order));
+  }
+
+  appendPdf(bytes: Uint8Array): void {
+    let src: mupdf.PDFDocument;
+    try {
+      src = new mupdf.PDFDocument(bytes);
+    } catch {
+      throw new EditorError("Не удалось открыть добавляемый файл: он повреждён или это не PDF.");
+    }
+    try {
+      if (src.needsPassword()) throw new EditorError("Добавляемый файл защищён паролем.");
+      this.op("Объединение", (doc) => {
+        const map = doc.newGraftMap();
+        for (let i = 0; i < src.countPages(); i++) map.graftPage(-1, src, i);
+        map.destroy();
+      });
+    } finally {
+      src.destroy();
+    }
+  }
+
+  extractPages(pages: number[]): Uint8Array {
+    const doc = this.requireDoc();
+    const list = this.checkPages(pages);
+    if (list.length === 0) throw new EditorError("Не выбраны страницы.");
+    const out = new mupdf.PDFDocument();
+    try {
+      const map = out.newGraftMap();
+      for (const i of list) map.graftPage(-1, doc, i);
+      map.destroy();
+      return optimize(toBytes(out.saveToBuffer("")), this.addedFonts);
+    } finally {
+      out.destroy();
+    }
+  }
+
+  // ---------- аннотации ----------
+
+  annotations(pageIndex: number): AnnotInfo[] {
+    const page = this.loadPage(pageIndex);
+    try {
+      return page
+        .getAnnotations()
+        .map((a, index) => ({ index, type: a.getType(), rect: a.getBounds() }))
+        .filter((a) => a.type !== "Popup");
+    } finally {
+      page.destroy();
+    }
+  }
+
+  deleteAnnotation(pageIndex: number, index: number): void {
+    this.op("Удаление аннотации", () => {
+      const page = this.loadPage(pageIndex);
+      const annot = page.getAnnotations()[index];
+      if (!annot) throw new EditorError("Аннотация не найдена.");
+      page.deleteAnnotation(annot);
+      page.update();
+    });
+  }
+
+  /** Маркер по тексту между двумя точками (как выделение мышью). false — текста там нет. */
+  addHighlight(pageIndex: number, from: Point, to: Point, color: RGB): boolean {
+    const page = this.loadPage(pageIndex);
+    const stext = page.toStructuredText("preserve-whitespace");
+    const quads = stext.highlight(from, to);
+    stext.destroy();
+    if (quads.length === 0) {
+      page.destroy();
+      return false;
+    }
+    this.op("Маркер", () => {
+      const annot = page.createAnnotation("Highlight");
+      annot.setColor(color);
+      annot.setQuadPoints(quads);
+      annot.update();
+    });
+    page.destroy();
+    return true;
+  }
+
+  addInk(pageIndex: number, strokes: Point[][], color: RGB, width: number): void {
+    const valid = strokes.filter((s) => s.length > 1);
+    if (valid.length === 0) return;
+    this.op("Рисование", () => {
+      const page = this.loadPage(pageIndex);
+      const annot = page.createAnnotation("Ink");
+      annot.setInkList(valid);
+      annot.setColor(color);
+      annot.setBorderWidth(width);
+      annot.update();
+      page.destroy();
+    });
+  }
+
+  addRect(pageIndex: number, rect: Rect, color: RGB, width: number): void {
+    this.op("Прямоугольник", () => {
+      const page = this.loadPage(pageIndex);
+      const annot = page.createAnnotation("Square");
+      annot.setRect(rect);
+      annot.setColor(color);
+      annot.setBorderWidth(width);
+      annot.update();
+      page.destroy();
+    });
+  }
+
+  addNote(pageIndex: number, at: Point, text: string): void {
+    this.op("Заметка", () => {
+      const page = this.loadPage(pageIndex);
+      const annot = page.createAnnotation("Text");
+      annot.setRect([at[0], at[1], at[0] + 20, at[1] + 20]);
+      annot.setContents(text);
+      annot.setIcon("Comment");
+      annot.setColor([1, 0.8, 0]);
+      annot.update();
+      page.destroy();
+    });
+  }
+
+  // ---------- текст и картинки ----------
+
+  /** Новый текст; at — начало базовой линии первой строки. */
+  async addText(pageIndex: number, at: Point, text: string, size: number, color: RGB): Promise<void> {
+    if (text.trim() === "") return;
+    const font = await this.loadFont([DEFAULT_TEXT_FONT]);
+    this.op("Текст", (doc) => {
+      const page = this.loadPage(pageIndex);
+      insertText(doc, page, font.font, this.fontRef(doc, font.file, font.font), text, at, size, color);
+      page.destroy();
+    });
+  }
+
+  addImage(pageIndex: number, rect: Rect, imageBytes: Uint8Array): void {
+    let image: mupdf.Image;
+    try {
+      image = new mupdf.Image(imageBytes);
+    } catch {
+      throw new EditorError("Не удалось прочитать картинку. Поддерживаются PNG и JPEG.");
+    }
+    const fitted = fitRect(rect, image.getWidth(), image.getHeight());
+    this.op("Картинка", (doc) => {
+      const page = this.loadPage(pageIndex);
+      insertImage(doc, page, doc.addImage(image), fitted);
+      page.destroy();
+    });
+    image.destroy();
+  }
+
+  textLines(pageIndex: number): TextLine[] {
+    const page = this.loadPage(pageIndex);
+    try {
+      return extractLines(page).map(({ flags: _flags, ...line }) => line);
+    } finally {
+      page.destroy();
+    }
+  }
+
+  /** Заменить строку lineId (из последнего textLines) новым текстом; пустой текст удаляет строку. */
+  async replaceLine(pageIndex: number, lineId: number, newText: string): Promise<void> {
+    const before = this.findLine(pageIndex, lineId);
+    if (!before.horizontal) {
+      throw new EditorError("Эту строку нельзя изменить: текст повёрнут или вертикальный.");
+    }
+    const candidates = before.hidden ? [DEFAULT_TEXT_FONT] : fontCandidates(before.fontName, before.flags);
+    const font = newText.trim() ? await this.loadFont(candidates) : null;
+    this.op(before.hidden ? "Исправление распознанного текста" : "Правка текста", (doc) => {
+      const line = this.findLine(pageIndex, lineId);
+      if (line.text !== before.text) throw new EditorError("Строка изменилась, попробуйте ещё раз.");
+      const page = this.loadPage(pageIndex);
+      redactLine(page, line);
+      if (font) {
+        const ref = this.fontRef(doc, font.file, font.font);
+        if (line.hidden) {
+          // Скан не меняется: заменяем только невидимый текст на том же месте и той же ширины.
+          const [x0, , x1] = line.bbox;
+          const [, baseline] = line.origin;
+          const rect: Rect = [x0, baseline - line.size * WORD_HEIGHT_EM, x1, baseline];
+          insertHiddenText(doc, page, font.font, ref, [[{ text: newText.trim(), rect }]]);
+        } else {
+          insertText(doc, page, font.font, ref, newText, line.origin, line.size, line.color);
+        }
+      }
+      page.destroy();
+    });
+  }
+
+  /** Текст страницы (видимый и распознанный) для копирования. */
+  pageText(pageIndex: number): string {
+    const page = this.loadPage(pageIndex);
+    const stext = page.toStructuredText("preserve-whitespace");
+    try {
+      return stext.asText().replace(/ /g, " ").trimEnd();
+    } finally {
+      stext.destroy();
+      page.destroy();
+    }
+  }
+
+  /** Текст всего документа; страницы отделены заголовками, если их больше одной. */
+  documentText(): string {
+    const count = this.requireDoc().countPages();
+    const parts: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const text = this.pageText(i);
+      parts.push(count > 1 ? `=== Страница ${i + 1} ===\n\n${text}` : text);
+    }
+    return parts.join("\n\n") + "\n";
+  }
+
+  // ---------- распознавание ----------
+
+  /** Что на страницах: обычный текст, уже распознанный текст, скан или пусто. */
+  ocrPlan(pages: number[]): { page: number; kind: PageKind }[] {
+    return this.checkPages(pages).map((i) => {
+      const page = this.loadPage(i);
+      try {
+        return { page: i, kind: analyzePage(page).kind };
+      } finally {
+        page.destroy();
+      }
+    });
+  }
+
+  /** Картинка страницы для распознавания. */
+  ocrImage(pageIndex: number): OcrImage {
+    const page = this.loadPage(pageIndex);
+    try {
+      return renderForOcr(page);
+    } finally {
+      page.destroy();
+    }
+  }
+
+  /**
+   * Записать результаты распознавания одной отменяемой операцией. Прежний распознанный слой
+   * этой программы на странице заменяется. Возвращает число страниц, где найден текст.
+   */
+  async applyOcr(
+    results: { page: number; image: Pick<OcrImage, "scale" | "originX" | "originY">; result: OcrResult }[],
+  ): Promise<number> {
+    if (results.length === 0) return 0;
+    this.checkPages(results.map((r) => r.page));
+    const font = await this.loadFont([DEFAULT_TEXT_FONT]);
+    return this.op("Распознавание текста", (doc) => {
+      let found = 0;
+      for (const r of results) {
+        const page = this.loadPage(r.page);
+        removeOcrLayer(doc, page);
+        const lines = toHiddenLines(r.result, r.image);
+        if (lines.length > 0) {
+          insertHiddenText(doc, page, font.font, this.fontRef(doc, font.file, font.font), lines);
+          found++;
+        }
+        page.destroy();
+      }
+      return found;
+    });
+  }
+
+  // ---------- внутреннее ----------
+
+  private requireDoc(): mupdf.PDFDocument {
+    if (!this.doc) throw new EditorError("Документ не открыт.");
+    return this.doc;
+  }
+
+  private loadPage(index: number): mupdf.PDFPage {
+    const doc = this.requireDoc();
+    if (!Number.isInteger(index) || index < 0 || index >= doc.countPages()) {
+      throw new EditorError(`Нет страницы ${index + 1}.`);
+    }
+    return doc.loadPage(index);
+  }
+
+  private checkPages(pages: number[]): number[] {
+    const count = this.requireDoc().countPages();
+    for (const i of pages) {
+      if (!Number.isInteger(i) || i < 0 || i >= count) throw new EditorError(`Нет страницы ${i + 1}.`);
+    }
+    return pages;
+  }
+
+  private rotationOf(page: mupdf.PDFPage): Rotation {
+    const r = page.getObject().getInheritable("Rotate");
+    const v = r.isNull() ? 0 : r.asNumber();
+    return ((((Math.round(v / 90) * 90) % 360) + 360) % 360) as Rotation;
+  }
+
+  private findLine(pageIndex: number, lineId: number) {
+    const page = this.loadPage(pageIndex);
+    try {
+      const line = extractLines(page)[lineId];
+      if (!line) throw new EditorError("Строка не найдена.");
+      return line;
+    } finally {
+      page.destroy();
+    }
+  }
+
+  private snapshot(): Uint8Array {
+    return toBytes(this.requireDoc().saveToBuffer(""));
+  }
+
+  /** Заменить открытый документ состоянием из снимка. */
+  private replaceDoc(bytes: Uint8Array): void {
+    const pdf = parsePdf(bytes, this.password);
+    this.doc?.destroy();
+    this.doc = pdf;
+    this.fontRefs.clear();
+  }
+
+  private restore(s: Snapshot): void {
+    this.replaceDoc(s.bytes);
+    this.stateId = s.id;
+  }
+
+  /** Одна отменяемая операция: всё или ничего. */
+  private op<T>(label: string, fn: (doc: mupdf.PDFDocument) => T): T {
+    const before = this.snapshot();
+    let result: T;
+    try {
+      result = fn(this.requireDoc());
+    } catch (e) {
+      this.replaceDoc(before);
+      throw e;
+    }
+    this.undoStack.push({ bytes: before, id: this.stateId, label });
+    this.redoStack = [];
+    this.stateId = this.nextId++;
+    let total = this.undoStack.reduce((sum, s) => sum + s.bytes.length, 0);
+    while (this.undoStack.length > MAX_UNDO_STEPS || (total > MAX_HISTORY_BYTES && this.undoStack.length > 1)) {
+      total -= this.undoStack.shift()!.bytes.length;
+    }
+    return result;
+  }
+
+  private async loadFont(candidates: string[]): Promise<{ file: string; font: mupdf.Font }> {
+    for (const file of candidates) {
+      const cached = this.fontObjects.get(file);
+      if (cached) return { file, font: cached };
+      const bytes = await this.fonts.load(file);
+      if (bytes) {
+        const font = new mupdf.Font(file.replace(/\.\w+$/, ""), bytes);
+        this.fontObjects.set(file, font);
+        return { file, font };
+      }
+    }
+    throw new EditorError("Не найден подходящий шрифт в C:\\Windows\\Fonts.");
+  }
+
+  /** Внедрённый в документ шрифт; переиспользуется, пока объект жив (после undo — добавляется заново). */
+  private fontRef(doc: mupdf.PDFDocument, file: string, font: mupdf.Font): mupdf.PDFObject {
+    const cached = this.fontRefs.get(file);
+    if (cached) {
+      try {
+        const obj = cached.ref.resolve();
+        if (obj.isDictionary() && obj.get("BaseFont").asName() === cached.baseFont) return cached.ref;
+      } catch {
+        // объект удалён отменой — добавим заново
+      }
+    }
+    const ref = doc.addFont(font);
+    fixSpaceMapping(ref, font);
+    this.fontRefs.set(file, { ref, baseFont: ref.resolve().get("BaseFont").asName() });
+    this.addedFonts = true;
+    return ref;
+  }
+}
