@@ -57,12 +57,18 @@ export interface ScanLook {
   /** Толщина штриха в долях высоты строчной буквы; по ней угадывается жирный. */
   stroke: number;
   bold: boolean;
+  /** Шрифт с засечками; null — букв слишком мало или они слишком мелкие, чтобы судить. */
+  serif: boolean | null;
   /** Отрезки штрихов каждого слова (в тех же долях): жирный угадывается и по отдельным словам. */
   wordStrokes: number[][];
   /** Чернила слов по горизонтали; null — слово на скане не найдено. */
   spans: ([number, number] | null)[];
   /** Пиксели чернил каждого слова в растре оценки — их и стирать. */
   pixels: number[][];
+  /** Слово слито с подписью или печатью: сдвинуть его — значит порвать их. */
+  fused: boolean[];
+  /** Пиксели растра оценки на длинных горизонтальных линиях (подчёркивание, таблица): их не стирать. */
+  rules: Uint8Array;
   /** Кегль на случай, когда букв на скане не нашлось. */
   fallbackSize: number;
   raster: Raster;
@@ -70,6 +76,11 @@ export interface ScanLook {
 
 /** Штрих толще этой доли высоты строчной буквы — жирный шрифт. */
 const BOLD_STROKE = 0.225;
+/**
+ * Горизонтальные штрихи тоньше этой доли вертикальных — шрифт с засечками. На сканах у Times
+ * New Roman и Cambria (и жирных) 0,46–0,73, у Arial и рубленых шрифтов служебок (и жирных) 0,80–1,02.
+ */
+const SERIF_CONTRAST = 0.765;
 /** Наклон строки больше 2° — это не перекос скана, а ошибка оценки. */
 const MAX_SLOPE = 0.035;
 
@@ -96,15 +107,6 @@ export function wordsInk(look: ScanLook, words: number[]): RGB | null {
   const hists = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
   for (const i of pixels) if (r.lum[i] <= limit) for (let c = 0; c < 3; c++) hists[c][r.rgb[3 * i + c]]++;
   return hists.map((h) => percentile(h, 0.5) / 255) as RGB;
-}
-
-/**
- * Шрифт с засечками или без — по отношению высоты прописных к высоте строчных:
- * у Times New Roman 1,48, у Arial 1,38 (на сканах — 1,47–1,49 и 1,32–1,37).
- */
-export function looksSerif(look: ScanLook): boolean | null {
-  if (!look.capHeight || !look.xHeight) return null;
-  return look.capHeight / look.xHeight > 1.42;
 }
 
 /** Кегль, при котором буквы шрифта будут той же высоты, что на скане. */
@@ -296,6 +298,13 @@ const median = (values: number[]) => {
   return sorted[Math.floor(sorted.length / 2)];
 };
 
+/** Среднее средней половины значений: дробное, в отличие от медианы целых длин отрезков. */
+const middleMean = (values: number[]) => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.slice(Math.floor(sorted.length / 4), Math.ceil((3 * sorted.length) / 4));
+  return mid.reduce((sum, v) => sum + v, 0) / mid.length;
+};
+
 /**
  * Оценить строку скана по словам распознанного слоя. null — на месте строки нет различимых
  * чернил (пустое место, очень бледный скан).
@@ -344,27 +353,94 @@ export function analyzeScanLine(page: mupdf.PDFPage, words: HiddenWord[]): ScanL
   const skew = profileSlope(r, isInk, core, lhPx);
   const xc = (core[0] + core[2]) / 2;
 
-  // Буквы — связные области чернил с серединой в наклонной полосе строки; слово — по середине области.
-  const { blobs, labels } = findBlobs(r, isInk);
+  // Длинные горизонтальные отрезки чернил — подчёркивания и линии таблиц. Буквами они не считаются
+  // и не стираются, а буквы, которые их касаются (выносные р, у, д), остаются отдельными.
+  const rule = new Uint8Array(r.w * r.h);
+  const ruleRun = Math.max(8, 1.5 * lhPx);
+  for (let y = 0; y < r.h; y++) {
+    for (let x = 0; x < r.w; ) {
+      if (!isInk(y * r.w + x)) {
+        x++;
+        continue;
+      }
+      let e = x;
+      while (e < r.w && isInk(y * r.w + e)) e++;
+      if (e - x >= ruleRun) rule.fill(1, y * r.w + x, y * r.w + e);
+      x = e;
+    }
+  }
+
+  // Буквы — связные области чернил с серединой в наклонной полосе строки.
+  const { blobs, labels } = findBlobs(r, (i) => isInk(i) && rule[i] === 0);
   const toPage = { x: (x: number) => (x + r.x0) / s, y: (y: number) => (y + r.y0) / s };
   const margin = 0.15 * lhPx;
-  const wordBoxes = words.map((w) => [X(w.rect[0]), X(w.rect[2])]);
-  const owned = blobs
-    .map((blob, id) => ({ blob, id, cx: (blob.x0 + blob.x1) / 2, cy: (blob.y0 + blob.y1) / 2 }))
-    .filter(({ blob, cx, cy }) => {
-      const shift = skew * (cx - xc);
-      return !blob.edge && cy >= core[1] + shift - margin && cy <= core[3] + shift + margin;
-    })
-    .map((b) => ({ ...b, word: wordBoxes.findIndex(([a, z]) => b.cx >= a && b.cx < z) }))
-    .filter((b) => b.word >= 0);
-  const tall = owned.map((b) => b.blob.y1 - b.blob.y0).filter((h) => h >= 3);
+  const shiftAt = (x: number) => skew * (x - xc);
+  const all = blobs.map((blob, id) => ({ blob, id, cx: (blob.x0 + blob.x1) / 2, cy: (blob.y0 + blob.y1) / 2, word: -1 }));
+  const inBand = all.filter(({ blob, cx, cy }) => !blob.edge && cy >= core[1] + shiftAt(cx) - margin && cy <= core[3] + shiftAt(cx) + margin);
+  const tall = inBand.filter((b) => b.cx >= core[0] && b.cx < core[2]).map((b) => b.blob.y1 - b.blob.y0).filter((h) => h >= 3);
   if (tall.length === 0) return null;
   const hMed = median(tall);
-  // Линии таблиц и подчёркивания — не буквы. Высокая и широкая область — буквы, слипшиеся с соседней строкой.
-  const isRule = (b: Blob) =>
-    (b.y1 - b.y0 > 2.2 * hMed && b.x1 - b.x0 < 0.5 * hMed) || (b.x1 - b.x0 > 4 * hMed && b.y1 - b.y0 < 0.35 * hMed);
-  const isMerged = (b: Blob) => b.y1 - b.y0 > 1.8 * hMed && !isRule(b);
-  const letters = owned.filter((b) => !isRule(b.blob) && !isMerged(b.blob) && b.blob.y1 - b.blob.y0 >= 0.45 * hMed);
+  // Вертикальные линии таблиц — не буквы. Очень высокая или выходящая за полосу строки область —
+  // буквы, слипшиеся с подписью, печатью или соседней строкой: от неё берутся только пиксели
+  // в полосе этой строки. Скобки и «ф» тоже высокие, но в полосе строки.
+  const isRule = (b: Blob) => b.y1 - b.y0 > 2.2 * hMed && b.x1 - b.x0 < 0.5 * hMed;
+  const isMerged = (b: Blob) => {
+    if (isRule(b)) return false;
+    const cx = (b.x0 + b.x1) / 2;
+    const outside = b.y0 < core[1] + shiftAt(cx) - margin || b.y1 > core[3] + shiftAt(cx) + margin;
+    return b.edge || b.y1 - b.y0 > 2.4 * hMed || (b.y1 - b.y0 > 1.8 * hMed && outside);
+  };
+
+  // Границы слов — по просветам между чернилами у краёв рамок распознавания. Рамки неточны:
+  // у точного распознавания они сдвинуты вправо примерно на полбуквы, поэтому просвет ищется
+  // от конца рамки слова (без высоты буквы) до начала рамки следующего. Подпись или печать
+  // поверх слов тоже учитывается: её штрих в полосе строки — не просвет.
+  const wordBoxes = words.map((w) => [X(w.rect[0]), X(w.rect[2])]);
+  const owned = inBand.filter((b) => !isRule(b.blob) && !isMerged(b.blob));
+  const merged = all.filter((b) => isMerged(b.blob) && b.blob.y1 >= core[1] - margin && b.blob.y0 <= core[3] + margin);
+  // Штрихи слипшихся областей — только в середине полосы: края полосы задевают буквы соседних строк.
+  const quarter = (core[3] - core[1]) / 4;
+  const inBandRow = (i: number) => {
+    const x = i % r.w;
+    const y = (i - x) / r.w;
+    return y >= core[1] + shiftAt(x) + quarter && y <= core[3] + shiftAt(x) - quarter;
+  };
+  const columns = new Uint32Array(r.w);
+  for (const b of owned) {
+    // Точки шума не закрывают просвет.
+    if (b.blob.y1 - b.blob.y0 < 0.15 * hMed && b.blob.x1 - b.blob.x0 < 0.15 * hMed) continue;
+    for (const i of b.blob.pixels) columns[i % r.w]++;
+  }
+  for (const b of merged) for (const i of b.blob.pixels) if (inBandRow(i)) columns[i % r.w]++;
+  const cuts = wordBoxes.slice(1).map(([next], j) => {
+    const [a0, a1] = wordBoxes[j];
+    const lo = clamp(Math.round(Math.min(a1, next) - hMed), Math.round((a0 + a1) / 2), r.w - 1);
+    const hi = clamp(Math.round(next), lo + 1, r.w);
+    // Самый широкий участок с наименьшим количеством чернил.
+    let least = Infinity;
+    for (let x = lo; x < hi; x++) least = Math.min(least, columns[x]);
+    let best: [number, number] = [lo, hi];
+    let width = 0;
+    for (let x = lo, from = -1; x <= hi; x++) {
+      if (x < hi && columns[x] === least) {
+        if (from < 0) from = x;
+      } else if (from >= 0) {
+        if (x - from > width) [best, width] = [[from, x], x - from];
+        from = -1;
+      }
+    }
+    return (best[0] + best[1]) / 2;
+  });
+  const first = wordBoxes[0][0] - 0.75 * hMed;
+  const last = wordBoxes[words.length - 1][1] + 0.75 * hMed;
+  for (const b of owned) {
+    if (b.cx < first || b.cx >= last) continue;
+    let k = 0;
+    while (k < cuts.length && b.cx >= cuts[k]) k++;
+    b.word = k;
+  }
+  const assigned = owned.filter((b) => b.word >= 0);
+  const letters = assigned.filter((b) => b.blob.y1 - b.blob.y0 >= 0.45 * hMed);
   if (letters.length === 0) return null;
 
   // Базовая линия с перекосом — по низу всех букв строки. Начало — наклон по профилям и медиана,
@@ -402,24 +478,41 @@ export function analyzeScanLine(page: mupdf.PDFPage, words: HiddenWord[]): ScanL
   const unit = xHeight ?? (capHeight ? 0.72 * capHeight : roughUnit);
   const top = capHeight ?? 1.45 * unit;
 
-  // Всё, что относится к словам строки: буквы, точки, надстрочные знаки — без линий и соседних строк.
-  const kept = owned.filter(({ blob, cx }) => {
+  // Всё, что относится к словам строки: буквы, точки, надстрочные знаки — без соседних строк.
+  const kept = assigned.filter(({ blob, cx }) => {
     const x = toPage.x(cx);
-    return !isRule(blob) && !isMerged(blob) && toPage.y(blob.y1) >= at(x) - 1.3 * top && toPage.y(blob.y0) <= at(x) + 0.2 * unit;
+    return toPage.y(blob.y1) >= at(x) - 1.3 * top && toPage.y(blob.y0) <= at(x) + 0.2 * unit;
   });
   const ascent = Math.min(1.8 * top, Math.max(top, ...kept.map((b) => at(toPage.x(b.cx)) - toPage.y(b.blob.y0))));
   const descent = Math.min(0.8 * unit, Math.max(0, ...kept.map((b) => toPage.y(b.blob.y1) - at(toPage.x(b.cx)))));
-  // Слипшиеся со строкой выше или ниже: стираются только их пиксели в полосе этой строки.
-  const merged = owned.filter((b) => isMerged(b.blob));
-  const bandPixels = (b: (typeof owned)[number]) => {
-    const x = toPage.x(b.cx);
-    const y0 = (at(x) - ascent) * s - r.y0;
-    const y1 = (at(x) + descent) * s - r.y0;
-    return b.blob.pixels.filter((i) => {
-      const y = Math.floor(i / r.w);
-      return y >= y0 && y < y1;
-    });
-  };
+
+  // Чернила слов: свои буквы целиком и пиксели слипшихся областей (подпись поверх слова) в полосе
+  // строки между границами слова.
+  const pad = 0.35 * hMed;
+  const ink0 = Math.min(...kept.filter((b) => b.word === 0).map((b) => b.blob.x0));
+  const ink1 = Math.max(...kept.filter((b) => b.word === words.length - 1).map((b) => b.blob.x1));
+  const edges = [Math.min(ink0, wordBoxes[0][0]) - pad, ...cuts, Math.max(ink1, wordBoxes[words.length - 1][1]) + pad];
+  const mergedPixels = words.map((): number[] => []);
+  const crossing = merged.filter((b) =>
+    b.blob.pixels.some((i) => {
+      const x = i % r.w;
+      const y = (i - x) / r.w;
+      const yb = at(toPage.x(x)) * s - r.y0;
+      return y <= yb && y >= yb - unit * s;
+    }),
+  );
+  for (const b of crossing) {
+    for (const i of b.blob.pixels) {
+      const x = i % r.w;
+      const y = (i - x) / r.w;
+      const yb = at(toPage.x(x)) * s - r.y0;
+      if (y < yb - ascent * s || y >= yb + descent * s) continue;
+      if (x < edges[0] || x >= edges[words.length]) continue;
+      let k = 0;
+      while (k < cuts.length && x >= cuts[k]) k++;
+      mergedPixels[k].push(i);
+    }
+  }
 
   // Толщина штриха: длины отрезков чернил по горизонтали в середине строчных (у слов без строчных —
   // прописных и цифр) букв, в долях высоты строчной.
@@ -438,19 +531,46 @@ export function analyzeScanLine(page: mupdf.PDFPage, words: HiddenWord[]): ScanL
       }
     }
   }
+  // Засечки: у шрифтов с засечками горизонтальные штрихи (верх и низ «о», перекладина «н») заметно
+  // тоньше вертикальных, у рубленых — почти такие же. Толщина вертикальных — отрезки чернил по
+  // горизонтали в середине букв, горизонтальных — короткие отрезки по вертикали.
+  const zone = (xHeight ?? capHeight ?? unit) * s;
+  const mask = new Uint8Array(r.w * r.h);
+  for (const b of kept) for (const i of b.blob.pixels) mask[i] = 1;
+  const baseRow = (x: number) => at(toPage.x(x)) * s - r.y0;
+  const isMask = (x: number, y: number) => y >= 0 && y < r.h && mask[y * r.w + x] === 1;
+  const across: number[] = [];
+  for (const f of [0.35, 0.5, 0.65]) {
+    for (let x = 0, run = 0; x <= r.w; x++) {
+      if (x < r.w && isMask(x, Math.round(baseRow(x) - f * zone))) run++;
+      else if (run > 0) [across[across.length], run] = [run, 0];
+    }
+  }
+  const down: number[] = [];
+  for (let x = 0; x < r.w; x++) {
+    const y0 = Math.round(baseRow(x));
+    for (let k = 0, run = 0; k <= 1.05 * zone + 1; k++) {
+      if (k <= 1.05 * zone && isMask(x, y0 - k)) run++;
+      else if (run > 0) {
+        if (run < 0.45 * zone) down.push(run);
+        run = 0;
+      }
+    }
+  }
+  const stem = across.length > 0 ? middleMean(across) : 0;
+  const serif = across.length >= 12 && down.length >= 40 && stem >= 1.8 ? middleMean(down) / stem < SERIF_CONTRAST : null;
+
   const strokeWords = lowerWords.size > 0 ? lowerWords : capWords;
   const runs = wordStrokes.flatMap((list, k) => (strokeWords.has(k) ? list : []));
   const stroke = runs.length > 0 ? median(runs) : 0;
 
-  const spans = words.map((_, k): [number, number] | null => {
-    const own = [...kept, ...merged].filter((b) => b.word === k);
-    if (own.length === 0) return null;
-    return [toPage.x(Math.min(...own.map((b) => b.blob.x0))), toPage.x(Math.max(...own.map((b) => b.blob.x1)))];
+  const pixels = words.map((_, k) => [...kept.filter((b) => b.word === k).flatMap((b) => b.blob.pixels), ...mergedPixels[k]]);
+  const spans = pixels.map((list): [number, number] | null => {
+    if (list.length === 0) return null;
+    let [a, z] = [r.w, 0];
+    for (const i of list) [a, z] = [Math.min(a, i % r.w), Math.max(z, (i % r.w) + 1)];
+    return [toPage.x(a), toPage.x(z)];
   });
-  const pixels = words.map((_, k) => [
-    ...kept.filter((b) => b.word === k).flatMap((b) => b.blob.pixels),
-    ...merged.filter((b) => b.word === k).flatMap(bandPixels),
-  ]);
 
   return {
     ink,
@@ -462,11 +582,174 @@ export function analyzeScanLine(page: mupdf.PDFPage, words: HiddenWord[]): ScanL
     descent,
     stroke,
     bold: stroke > BOLD_STROKE,
+    serif,
     wordStrokes,
     spans,
     pixels,
+    fused: mergedPixels.map((list) => list.length > 0),
+    rules: rule,
     fallbackSize: lh,
     raster: r,
+  };
+}
+
+/** Слово строки до правки для раскладки: края чернил, пункты. */
+export interface LayoutWord {
+  left: number;
+  right: number;
+  /** Слито с подписью или печатью — двигать нельзя. */
+  fixed: boolean;
+}
+
+/** Правка для раскладки: слова from..to−1 заменяются текстом ширины width (0 — удаляются). */
+export interface LayoutChange {
+  from: number;
+  to: number;
+  width: number;
+}
+
+/** Как строка прижата: по ней решается, в какую сторону растёт изменённый текст. */
+export type LineAnchor = "left" | "right" | "center";
+
+export interface LineLayout {
+  /** Сдвиг каждого старого слова по горизонтали, пункты. */
+  shifts: number[];
+  /** Начало и горизонтальное сжатие нового текста каждой правки; у удаления — null. */
+  runs: ({ x: number; scale: number } | null)[];
+}
+
+/** Сильнее новый текст не сжимается. */
+const MIN_SCALE = 0.7;
+
+/** Раскладка слева направо от начала строки при сжатии нового текста scale. */
+function flowLine(words: LayoutWord[], changes: LayoutChange[], space: number, scale: number) {
+  const shifts = words.map(() => 0);
+  const xs: (number | null)[] = changes.map(() => null);
+  const start = words[0].left;
+  let cursor: number | null = null;
+  let origCursor: number | null = null;
+  // Широкий промежуток — колонка или табуляция: слово за ним стоит на месте, пока текст в него не упрётся.
+  const place = (origL: number) => {
+    if (cursor === null) return start;
+    const gap = origL - (origCursor ?? origL);
+    return gap > 3 * space ? Math.max(origL, cursor + space) : cursor + gap;
+  };
+  let k = 0;
+  const visit = (j: number) => {
+    const x = place(words[j].left);
+    shifts[j] = x - words[j].left;
+    cursor = x + words[j].right - words[j].left;
+    origCursor = words[j].right;
+  };
+  changes.forEach((c, ci) => {
+    for (; k < c.from; k++) visit(k);
+    k = c.to;
+    const width = c.width * scale;
+    if (c.from < c.to) {
+      const origL = words[c.from].left;
+      const origR = words[c.to - 1].right;
+      if (width > 0) {
+        const x = place(origL);
+        xs[ci] = x;
+        // Небольшая разница ширины уходит в пробел после: слова дальше не сдвигаются.
+        cursor = Math.abs(width - (origR - origL)) < 0.6 * space ? origR + (x - origL) : x + width;
+      }
+      // У удаления следующее слово встаёт за предыдущим через промежуток после удалённого.
+      origCursor = origR;
+    } else {
+      const x: number = cursor === null ? start : cursor + space;
+      xs[ci] = x;
+      cursor = x + width;
+      origCursor ??= start - space;
+    }
+  });
+  for (; k < words.length; k++) visit(k);
+  return { shifts, xs };
+}
+
+/** Раскладка с учётом того, как строка прижата. */
+function anchoredLine(words: LayoutWord[], changes: LayoutChange[], space: number, scale: number, anchor: LineAnchor) {
+  if (anchor === "right") {
+    // Зеркально: строка растёт влево от правого края.
+    const n = words.length;
+    const mirrored = flowLine(
+      [...words].reverse().map((w) => ({ left: -w.right, right: -w.left, fixed: w.fixed })),
+      [...changes].reverse().map((c) => ({ from: n - c.to, to: n - c.from, width: c.width })),
+      space,
+      scale,
+    );
+    return {
+      shifts: words.map((_, k) => -mirrored.shifts[n - 1 - k]),
+      xs: changes.map((c, ci) => {
+        const x = mirrored.xs[changes.length - 1 - ci];
+        return x === null ? null : -(x + c.width * scale);
+      }),
+    };
+  }
+  const flow = flowLine(words, changes, space, scale);
+  if (anchor === "left") return flow;
+  const [l, r] = lineExtent(words, changes, scale, flow);
+  const off = (words[0].left + words[words.length - 1].right - l - r) / 2;
+  const changed = (k: number) => changes.some((c) => k >= c.from && k < c.to);
+  return { shifts: flow.shifts.map((d, k) => (changed(k) ? 0 : d + off)), xs: flow.xs.map((x) => (x === null ? null : x + off)) };
+}
+
+function lineExtent(words: LayoutWord[], changes: LayoutChange[], scale: number, lay: { shifts: number[]; xs: (number | null)[] }): [number, number] {
+  let l = Infinity;
+  let r = -Infinity;
+  words.forEach((w, k) => {
+    if (changes.some((c) => k >= c.from && k < c.to)) return;
+    [l, r] = [Math.min(l, w.left + lay.shifts[k]), Math.max(r, w.right + lay.shifts[k])];
+  });
+  changes.forEach((c, ci) => {
+    const x = lay.xs[ci];
+    if (x !== null) [l, r] = [Math.min(l, x), Math.max(r, x + c.width * scale)];
+  });
+  return [l, r];
+}
+
+/**
+ * Раскладка строки после правки, как при наборе: новый текст встаёт на место заменённых слов,
+ * следующие слова сдвигаются, сохраняя промежутки. Строка, прижатая вправо, растёт влево,
+ * по центру — в обе стороны. Если строка не помещается в пределы limit, новый текст сжимается;
+ * если сдвинуть пришлось бы слово, слитое с подписью, слова остаются на местах, а новый текст
+ * сжимается до места, которое ему есть.
+ */
+export function layoutLine(words: LayoutWord[], changes: LayoutChange[], space: number, anchor: LineAnchor, limit: [number, number]): LineLayout {
+  const total = changes.reduce((sum, c) => sum + c.width, 0);
+  let scale = 1;
+  for (let pass = 0; ; pass++) {
+    const lay = anchoredLine(words, changes, space, scale, anchor);
+    const kept = (k: number) => !changes.some((c) => k >= c.from && k < c.to);
+    if (words.some((w, k) => w.fixed && kept(k) && Math.abs(lay.shifts[k]) > 0.25)) {
+      return layoutInPlace(words, changes, space, limit);
+    }
+    const [l, r] = lineExtent(words, changes, scale, lay);
+    const over = Math.max(0, r - limit[1]) + Math.max(0, limit[0] - l);
+    if (over < 0.1 || scale <= MIN_SCALE || total === 0 || pass >= 4) {
+      return {
+        // Сдвиг меньше четверти пункта не стоит переписывать картинку.
+        shifts: lay.shifts.map((d) => (Math.abs(d) > 0.25 ? d : 0)),
+        runs: changes.map((c, ci) => (c.width > 0 && lay.xs[ci] !== null ? { x: lay.xs[ci]!, scale } : null)),
+      };
+    }
+    scale = Math.max(MIN_SCALE, scale * (1 - over / (total * scale)));
+  }
+}
+
+/** Слова на местах; новый текст сжимается до промежутка между соседями. */
+function layoutInPlace(words: LayoutWord[], changes: LayoutChange[], space: number, limit: [number, number]): LineLayout {
+  return {
+    shifts: words.map(() => 0),
+    runs: changes.map((c) => {
+      if (c.width === 0) return null;
+      const next = c.to < words.length ? words[c.to].left - space : limit[1];
+      let x: number;
+      if (c.from < c.to) x = words[c.from].left;
+      else if (c.from > 0) x = words[c.from - 1].right + space;
+      else return { x: words[0].left - space - c.width, scale: 1 };
+      return { x, scale: clamp((next - x) / c.width, MIN_SCALE, 1) };
+    }),
   };
 }
 
@@ -615,7 +898,8 @@ function storeImage(doc: mupdf.PDFDocument, place: Placement, pix: mupdf.Pixmap,
     if (filter.isName()) filters.push(filter.asName());
     else if (filter.isArray()) filter.forEach((f) => f.isName() && filters.push(f.asName()));
     const lossy = filters.some((f) => f === "DCTDecode" || f === "JPXDecode");
-    const quality = filters.length === 1 && filters[0] === "DCTDecode" ? jpegQuality(place.ref!.readRawStream().asUint8Array()) : null;
+    const original = jpegOf(doc, place.ref!, filters);
+    const quality = original ? jpegQuality(original) : null;
     const jpeg = lossy ? jpegBytes(pix, quality ?? 90) : null;
     const image = jpeg ? new mupdf.Image(jpeg) : new mupdf.Image(pix);
     try {
@@ -623,6 +907,7 @@ function storeImage(doc: mupdf.PDFDocument, place: Placement, pix: mupdf.Pixmap,
     } finally {
       image.destroy();
     }
+    if (jpeg && filters.length > 1 && filters.includes("FlateDecode")) ref.resolve().put(FLATE_JPEG, true);
     const cs = old.get("ColorSpace");
     const n = pix.getNumberOfComponents() - pix.getAlpha();
     const csIndexed = cs.isArray() && cs.get(0).isName() && cs.get(0).asName() === "Indexed";
@@ -638,20 +923,49 @@ function storeImage(doc: mupdf.PDFDocument, place: Placement, pix: mupdf.Pixmap,
 }
 
 /**
- * Стереть чернила слов words (номера в look.spans) во всех картинках страницы под ними:
- * пиксели чернил становятся цветом бумаги, у масок — прозрачными. Возвращает, монохромный ли
- * скан в этом месте (тогда и новый текст рисуется без сглаживания).
+ * Пометка картинки-JPEG, которая в исходном файле была обёрнута ещё и в FlateDecode (так кладут
+ * фон скана копиры — обёртка уменьшает его в несколько раз): при сохранении обёртка возвращается.
  */
-export function eraseScanWords(doc: mupdf.PDFDocument, page: mupdf.PDFPage, look: ScanLook, words: number[]): boolean {
+export const FLATE_JPEG = "PdfEditorFlateJpeg";
+
+/** Сжатие без потерь, которым бывает дополнительно обёрнут JPEG картинки. */
+const LOSSLESS = new Set(["FlateDecode", "LZWDecode", "ASCII85Decode", "ASCIIHexDecode", "RunLengthDecode"]);
+
+/**
+ * Байты JPEG картинки, чтобы узнать его качество. Сканеры копиров сжимают JPEG ещё и FlateDecode:
+ * внешние фильтры снимаются через временный поток с ними одними. null — картинка не JPEG.
+ */
+function jpegOf(doc: mupdf.PDFDocument, ref: mupdf.PDFObject, filters: string[]): Uint8Array | null {
+  if (filters[filters.length - 1] !== "DCTDecode") return null;
+  const raw = ref.readRawStream();
+  if (filters.length === 1) return raw.asUint8Array();
+  const outer = filters.slice(0, -1);
+  if (!outer.every((f) => LOSSLESS.has(f))) return null;
+  const dict = doc.newDictionary();
+  const names = doc.newArray();
+  for (const f of outer) names.push(doc.newName(f));
+  dict.put("Filter", names);
+  const parms = ref.resolve().get("DecodeParms");
+  if (parms.isArray()) {
+    const list = doc.newArray();
+    for (let i = 0; i < outer.length; i++) list.push(parms.get(i));
+    dict.put("DecodeParms", list);
+  }
+  const tmp = doc.addRawStream(raw, dict);
+  try {
+    return tmp.readStream().asUint8Array();
+  } catch {
+    return null;
+  } finally {
+    doc.deleteObject(tmp);
+  }
+}
+
+/** Пиксели слов в растре оценки, расширенные на grow: быстрая проверка прямоугольника. */
+function wordMask(look: ScanLook, words: number[], grow: number) {
   const r = look.raster;
-  const s = r.scale;
-  // Маска стирания в растре оценки: чернила слов, расширенные на край букв и ореолы JPEG.
-  const grow = Math.max(1, Math.round(0.5 * s));
   const mask = new Uint8Array(r.w * r.h);
-  let x0 = r.w;
-  let y0 = r.h;
-  let x1 = 0;
-  let y1 = 0;
+  let [x0, y0, x1, y1] = [r.w, r.h, 0, 0];
   for (const k of words) {
     for (const i of look.pixels[k] ?? []) {
       mask[i] = 1;
@@ -660,28 +974,72 @@ export function eraseScanWords(doc: mupdf.PDFDocument, page: mupdf.PDFPage, look
       [x0, y0, x1, y1] = [Math.min(x0, x), Math.min(y0, y), Math.max(x1, x + 1), Math.max(y1, y + 1)];
     }
   }
-  if (x1 <= x0) return false;
-  const sums = new Int32Array((r.w + 1) * (r.h + 1));
+  if (x1 <= x0) return null;
   const W = r.w + 1;
+  const sums = new Int32Array(W * (r.h + 1));
   for (let y = 0; y < r.h; y++) {
     for (let x = 0; x < r.w; x++) {
       sums[(y + 1) * W + x + 1] = mask[y * r.w + x] + sums[y * W + x + 1] + sums[(y + 1) * W + x] - sums[y * W + x];
     }
   }
-  /** Есть ли пиксель маски в прямоугольнике растра, расширенном на grow. */
-  const marked = (qx0: number, qy0: number, qx1: number, qy1: number) => {
-    const a = clamp(Math.floor(qx0) - grow, 0, r.w);
-    const b = clamp(Math.floor(qy0) - grow, 0, r.h);
-    const c = clamp(Math.ceil(qx1) + grow, 0, r.w);
-    const d = clamp(Math.ceil(qy1) + grow, 0, r.h);
-    if (c <= a || d <= b) return false;
-    return sums[d * W + c] - sums[b * W + c] - sums[d * W + a] + sums[b * W + a] > 0;
+  return {
+    /** Прямоугольник на странице, пункты. */
+    area: [(x0 - grow + r.x0) / r.scale, (y0 - grow + r.y0) / r.scale, (x1 + grow + r.x0) / r.scale, (y1 + grow + r.y0) / r.scale] as Rect,
+    /** Есть ли пиксель маски в прямоугольнике растра, расширенном на grow. */
+    marked(qx0: number, qy0: number, qx1: number, qy1: number) {
+      const a = clamp(Math.floor(qx0) - grow, 0, r.w);
+      const b = clamp(Math.floor(qy0) - grow, 0, r.h);
+      const c = clamp(Math.ceil(qx1) + grow, 0, r.w);
+      const d = clamp(Math.ceil(qy1) + grow, 0, r.h);
+      if (c <= a || d <= b) return false;
+      return sums[d * W + c] - sums[b * W + c] - sums[d * W + a] + sums[b * W + a] > 0;
+    },
   };
-  const area: Rect = [(x0 - grow + r.x0) / s, (y0 - grow + r.y0) / s, (x1 + grow + r.x0) / s, (y1 + grow + r.y0) / s];
+}
+
+/**
+ * Стереть слова words на картинках скана — закрасить цветом бумаги — и сдвинуть слова shifts
+ * (номер слова → сдвиг по горизонтали в пунктах, вдоль перекоса строки). Картинка переписывается
+ * в том же виде (JPEG — с прежним качеством). Возвращает, чёрно-белый ли скан.
+ */
+export function eraseScanWords(
+  doc: mupdf.PDFDocument,
+  page: mupdf.PDFPage,
+  look: ScanLook,
+  words: number[],
+  shifts: Map<number, number> = new Map(),
+): boolean {
+  const r = look.raster;
+  const s = r.scale;
+  // Маски в растре оценки: чернила слов, расширенные на край букв и ореолы JPEG.
+  const grow = Math.max(1, Math.round(0.5 * s));
+  const groups = new Map<number, number[]>();
+  for (const [k, dx] of shifts) if (dx !== 0) groups.set(dx, [...(groups.get(dx) ?? []), k]);
+  const erase = wordMask(look, words, grow);
+  const moves = [...groups].flatMap(([dx, list]) => {
+    const mask = wordMask(look, list, grow);
+    return mask ? [{ dx, dy: look.slope * dx, mask }] : [];
+  });
+  if (!erase && moves.length === 0) return false;
+  // Подчёркивание под словом остаётся на месте: ни стирается, ни сдвигается.
+  const onRule = (x: number, y: number) => {
+    const xi = Math.floor(x);
+    const yi = Math.floor(y);
+    if (xi < 0 || xi >= r.w) return false;
+    for (let j = Math.max(0, yi - 1); j <= Math.min(r.h - 1, yi + 1); j++) if (look.rules[j * r.w + xi]) return true;
+    return false;
+  };
+  let area: Rect | null = erase?.area ?? null;
+  for (const m of moves) {
+    const [a0, a1, a2, a3] = m.mask.area;
+    for (const box of [m.mask.area, [a0 + m.dx, a1 + m.dy, a2 + m.dx, a3 + m.dy] as Rect]) {
+      area = area ? [Math.min(area[0], box[0]), Math.min(area[1], box[1]), Math.max(area[2], box[2]), Math.max(area[3], box[3])] : box;
+    }
+  }
 
   const { list, dispose } = placements(doc, page);
   try {
-    const touched = list.filter((p) => overlaps(mupdf.Rect.transform([0, 0, 1, 1], p.ctm) as Rect, area));
+    const touched = list.filter((p) => overlaps(mupdf.Rect.transform([0, 0, 1, 1], p.ctm) as Rect, area!));
     if (touched.some((p) => !p.ref)) {
       throw new EditorError("Этот скан нельзя изменить: картинка встроена в страницу особым образом. Выберите «Только текст» — изменится только распознанный текст.");
     }
@@ -711,23 +1069,49 @@ export function eraseScanWords(doc: mupdf.PDFDocument, page: mupdf.PDFPage, look
         const n = pix.getNumberOfComponents();
         const stride = pix.getStride();
         const toImage = mupdf.Matrix.concat(mupdf.Matrix.invert(place.ctm), mupdf.Matrix.scale(W, H));
-        const [ix0, iy0, ix1, iy1] = mupdf.Rect.transform(area, toImage);
         const fromImage = mupdf.Matrix.concat(mupdf.Matrix.invert(toImage), mupdf.Matrix.scale(s, s));
         const fill = place.stencil
           ? [0]
           : n - pix.getAlpha() === 1
             ? [Math.round(255 * (0.3 * look.paper[0] + 0.59 * look.paper[1] + 0.11 * look.paper[2]))]
             : look.paper.map((c) => Math.round(255 * c));
-        const changes: number[] = [];
-        for (let iy = clamp(Math.floor(iy0), 0, H); iy < clamp(Math.ceil(iy1), 0, H); iy++) {
-          for (let ix = clamp(Math.floor(ix0), 0, W); ix < clamp(Math.ceil(ix1), 0, W); ix++) {
-            const [qx0, qy0, qx1, qy1] = mupdf.Rect.transform([ix, iy, ix + 1, iy + 1], fromImage);
-            if (marked(qx0 - r.x0, qy0 - r.y0, qx1 - r.x0, qy1 - r.y0)) changes.push(iy * stride + ix * n);
+        /** Пиксели картинки, на которые приходится маска. */
+        const covered = (mask: NonNullable<ReturnType<typeof wordMask>>) => {
+          const [ix0, iy0, ix1, iy1] = mupdf.Rect.transform(mask.area, toImage);
+          const out: number[] = [];
+          for (let iy = clamp(Math.floor(iy0), 0, H); iy < clamp(Math.ceil(iy1), 0, H); iy++) {
+            for (let ix = clamp(Math.floor(ix0), 0, W); ix < clamp(Math.ceil(ix1), 0, W); ix++) {
+              const [qx0, qy0, qx1, qy1] = mupdf.Rect.transform([ix, iy, ix + 1, iy + 1], fromImage);
+              if (mask.marked(qx0 - r.x0, qy0 - r.y0, qx1 - r.x0, qy1 - r.y0) && !onRule((qx0 + qx1) / 2 - r.x0, (qy0 + qy1) / 2 - r.y0)) {
+                out.push(iy * stride + ix * n);
+              }
+            }
           }
-        }
-        if (changes.length === 0) continue;
+          return out;
+        };
         const px = pix.getPixels();
-        for (const at of changes) for (let c = 0; c < fill.length; c++) px[at + c] = fill[c];
+        const erased = erase ? covered(erase) : [];
+        // Сдвигаемые слова: запомнить, стереть, затем положить на новое место поверх бумаги
+        // (берётся более тёмный пиксель, чтобы ореол слова не стирал соседние буквы).
+        const lifted = moves.map((m) => {
+          const at = covered(m.mask);
+          const di = Math.round(m.dx * toImage[0] + m.dy * toImage[2]);
+          const dj = Math.round(m.dx * toImage[1] + m.dy * toImage[3]);
+          return { at, di, dj, values: at.map((i) => Array.from(px.subarray(i, i + n))) };
+        });
+        if (erased.length === 0 && lifted.every((m) => m.at.length === 0)) continue;
+        for (const at of [...erased, ...lifted.flatMap((m) => m.at)]) for (let c = 0; c < fill.length; c++) px[at + c] = fill[c];
+        for (const m of lifted) {
+          m.at.forEach((at, j) => {
+            const iy = Math.floor(at / stride) + m.dj;
+            const ix = (at % stride) / n + m.di;
+            if (ix < 0 || iy < 0 || ix >= W || iy >= H) return;
+            const to = iy * stride + ix * n;
+            for (let c = 0; c < fill.length; c++) {
+              px[to + c] = place.stencil ? Math.max(px[to + c], m.values[j][c]) : Math.min(px[to + c], m.values[j][c]);
+            }
+          });
+        }
         storeImage(doc, place, pix, !place.stencil && place.image.getBitsPerComponent() === 1 && components === 1);
       } finally {
         pix.destroy();
@@ -743,6 +1127,8 @@ export function eraseScanWords(doc: mupdf.PDFDocument, page: mupdf.PDFPage, look
 export interface ScanRun {
   text: string;
   x: number;
+  /** Горизонтальное сжатие сверх общего растяжения (новый текст длиннее места). */
+  scale?: number;
 }
 
 /**
@@ -767,8 +1153,9 @@ export function drawScanText(
     if (run.text.trim() === "") continue;
     const ox = run.x;
     const oy = baselineAt(look, run.x);
-    const trm: mupdf.Matrix = [size * stretch * cos, size * stretch * sin, size * sin, -size * cos, ox, oy];
-    const width = measureText(font, run.text, size) * stretch;
+    const wide = stretch * (run.scale ?? 1);
+    const trm: mupdf.Matrix = [size * wide * cos, size * wide * sin, size * sin, -size * cos, ox, oy];
+    const width = measureText(font, run.text, size) * wide;
     // Вверх от базовой линии в пространстве страницы (y вниз) — (sin, −cos).
     const point = (along: number, em: number): [number, number] => [ox + along * cos + em * size * sin, oy + along * sin - em * size * cos];
     const corners = [point(0, -0.4), point(width, -0.4), point(0, 1.1), point(width, 1.1)];

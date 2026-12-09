@@ -21,13 +21,15 @@ import {
   baselineAt,
   drawScanText,
   eraseScanWords,
-  looksSerif,
+  layoutLine,
   scanFontFile,
   scanFontSize,
   wordsBold,
   wordsInk,
+  type LineAnchor,
   type ScanRun,
   type ScanStyle,
+  FLATE_JPEG,
 } from "./scan-edit";
 import { extractLines, redactLine, type LineData, type LineWord } from "./text-edit";
 import { diffWords, type WordChange } from "./word-diff";
@@ -52,6 +54,11 @@ import {
 const SAVE_OPTIONS = "garbage=compact,compress";
 
 const hiddenWord = ({ text, rect }: HiddenWord): HiddenWord => ({ text, rect });
+
+/** Левый и правый край текста страницы: по ним видно, как прижата строка. */
+function textBlock(lines: LineData[]): [number, number] {
+  return [Math.min(...lines.map((l) => l.bbox[0])), Math.max(...lines.map((l) => l.bbox[2]))];
+}
 
 /**
  * Слова распознанной строки после правки только распознанного текста: неизменённые остаются
@@ -96,6 +103,46 @@ function toBytes(buf: mupdf.Buffer): Uint8Array {
 }
 
 /**
+ * Картинки страниц (и вложенных форм) с ключом key в словаре. Только через ресурсы страниц:
+ * перебор всех объектов файла после subsetFonts ломает в MuPDF запись потоков при сохранении.
+ */
+function markedStreams(doc: mupdf.PDFDocument, key: string): mupdf.PDFObject[] {
+  const found = new Map<number, mupdf.PDFObject>();
+  const seen = new Set<number>();
+  const walk = (resources: mupdf.PDFObject) => {
+    const xobjects = resources.get("XObject");
+    if (!xobjects.isDictionary()) return;
+    xobjects.forEach((ref) => {
+      if (!ref.isIndirect() || seen.has(ref.asIndirect())) return;
+      seen.add(ref.asIndirect());
+      if (!ref.isStream()) return;
+      if (!ref.get(key).isNull()) found.set(ref.asIndirect(), ref);
+      if (ref.get("Subtype").isName() && ref.get("Subtype").asName() === "Form") walk(ref.get("Resources"));
+    });
+  };
+  for (let i = 0; i < doc.countPages(); i++) walk(doc.findPage(i).getInheritable("Resources"));
+  return [...found.values()];
+}
+
+/** Сохранённые без фильтров JPEG (сжатые при сохранении во FlateDecode) снова объявить JPEG. */
+function rewrapJpeg(bytes: Uint8Array): Uint8Array {
+  const doc = new mupdf.PDFDocument(bytes);
+  try {
+    for (const ref of markedStreams(doc, FLATE_JPEG)) {
+      const obj = ref;
+      const filters = doc.newArray();
+      if (obj.get("Filter").isName()) filters.push(obj.get("Filter"));
+      filters.push(doc.newName("DCTDecode"));
+      obj.put("Filter", filters);
+      obj.delete(FLATE_JPEG);
+    }
+    return toBytes(doc.saveToBuffer(SAVE_OPTIONS));
+  } finally {
+    doc.destroy();
+  }
+}
+
+/**
  * Чистка в отдельной копии: сборка мусора и сжатие, при необходимости — урезка
  * внедрённых шрифтов до использованных глифов. В открытом документе garbage-сборка
  * перенумеровывает объекты и ломает журнал отмены, поэтому — только в копии.
@@ -106,7 +153,12 @@ function optimize(bytes: Uint8Array, subset: boolean): Uint8Array {
   try {
     doc = new mupdf.PDFDocument(bytes);
     if (subset) doc.subsetFonts();
-    const out = toBytes(doc.saveToBuffer(SAVE_OPTIONS));
+    const wrap = markedStreams(doc, FLATE_JPEG);
+    // JPEG без фильтров MuPDF при сохранении сожмёт во FlateDecode; вторым проходом ему
+    // возвращается и DCTDecode.
+    for (const ref of wrap) ref.writeStream(ref.readRawStream());
+    let out = toBytes(doc.saveToBuffer(SAVE_OPTIONS));
+    if (wrap.length > 0) out = rewrapJpeg(out);
     new mupdf.PDFDocument(out).destroy(); // проверка, что результат открывается
     return out;
   } catch {
@@ -513,7 +565,7 @@ export class PdfEditor {
       const left = look.spans.find((span) => span !== null)?.[0] ?? line.bbox[0];
       return {
         size: { serif: scanFontSize(look, true), sans: scanFontSize(look, false) },
-        serif: looksSerif(look),
+        serif: look.serif,
         bold: look.bold,
         color: look.ink,
         left,
@@ -550,7 +602,7 @@ export class PdfEditor {
         if (changes.length === 0) return;
         const words =
           scan && scanFonts
-            ? this.editScanWords(doc, page, scanFonts, scan, old, next, changes)
+            ? this.editScanWords(doc, page, scanFonts, scan, old, next, changes, textBlock(lines))
             : recognizedWords(hiddenFont.font, old, next, changes);
         const ref = this.fontRef(doc, hiddenFont.file, hiddenFont.font);
         if (hasOcrLayer(page)) {
@@ -578,6 +630,7 @@ export class PdfEditor {
     old: LineWord[],
     next: string[],
     changes: WordChange[],
+    block: [number, number],
   ): HiddenWord[] {
     const analyzed = analyzeScanLine(page, old);
     if (!analyzed) {
@@ -605,28 +658,52 @@ export class PdfEditor {
     const right = (k: number) => look.spans[k]?.[1] ?? old[k].rect[2];
     const [, y0, , y1] = old[0].rect;
 
-    const monochrome = eraseScanWords(doc, page, look, erased);
+    // Как строка прижата — по краям текста страницы: от этого зависит, куда растёт правка.
+    const lineL = left(0);
+    const lineR = right(old.length - 1);
+    const near = 2 * space;
+    const anchor: LineAnchor =
+      lineL - block[0] < near
+        ? "left"
+        : block[1] - lineR < near && lineL > block[0] + 0.25 * (block[1] - block[0])
+          ? "right"
+          : lineL - block[0] > 4 * space && Math.abs(lineL + lineR - block[0] - block[1]) / 2 < near
+            ? "center"
+            : "left";
+    const texts = changes.map((c) => next.slice(c.nfrom, c.nto).join(" "));
+    const layout = layoutLine(
+      old.map((_, k) => ({ left: left(k), right: right(k), fixed: look.fused[k] })),
+      changes.map((c, ci) => ({ from: c.from, to: c.to, width: texts[ci] ? measureText(font, texts[ci], size) * stretch : 0 })),
+      space,
+      anchor,
+      [Math.min(block[0], lineL), Math.max(block[1], lineR)],
+    );
+    const shifts = new Map(layout.shifts.flatMap((dx, k): [number, number][] => (dx !== 0 ? [[k, dx]] : [])));
+
+    const monochrome = eraseScanWords(doc, page, look, erased, shifts);
     const runs: ScanRun[] = [];
     const words: HiddenWord[] = [];
+    const keep = (k: number) => {
+      const word = hiddenWord(old[k]);
+      const dx = layout.shifts[k];
+      words.push(dx === 0 ? word : { ...word, rect: [word.rect[0] + dx, word.rect[1], word.rect[2] + dx, word.rect[3]] });
+    };
     let k = 0;
-    for (const c of changes) {
-      for (; k < c.from; k++) words.push(hiddenWord(old[k]));
-      const tokens = next.slice(c.nfrom, c.nto);
-      if (tokens.length > 0) {
-        const text = tokens.join(" ");
-        const width = measureText(font, text, size) * stretch;
-        const x = c.from < c.to ? left(c.from) : c.from > 0 ? right(c.from - 1) + space : left(0) - space - width;
-        runs.push({ text, x });
-        let cx = x;
-        for (const token of tokens) {
-          const w = measureText(font, token, size) * stretch;
+    changes.forEach((c, ci) => {
+      for (; k < c.from; k++) keep(k);
+      const run = layout.runs[ci];
+      if (run) {
+        runs.push({ text: texts[ci], x: run.x, scale: run.scale });
+        let cx = run.x;
+        for (const token of next.slice(c.nfrom, c.nto)) {
+          const w = measureText(font, token, size) * stretch * run.scale;
           words.push({ text: token, rect: [cx, y0, cx + w, y1] });
-          cx += w + space;
+          cx += w + space * run.scale;
         }
       }
       k = c.to;
-    }
-    for (; k < old.length; k++) words.push(hiddenWord(old[k]));
+    });
+    for (; k < old.length; k++) keep(k);
     drawScanText(doc, page, font, runs, size, stretch, look, monochrome);
     return words;
   }

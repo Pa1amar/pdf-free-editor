@@ -461,9 +461,15 @@ pub fn ctc_decode(probs: &[f32], steps: usize, classes: usize, chars: &[char]) -
     RecText { text, cols, score }
 }
 
+/// Насколько столбцы CTC запаздывают относительно букв, в шагах букв.
+const CTC_LAG: f32 = 0.45;
+
 /// Слова строки с прямоугольниками на странице: границы слов — по столбцам CTC, переведённым
 /// в координаты строки и дальше через её четырёхугольник. `tensor_w` — ширина входа, `line_w` —
 /// ширина изображения строки внутри него, `crop_w` — ширина вырезанной строки.
+///
+/// Сеть выдаёт букву ближе к её правому краю, поэтому столбцы сдвинуты вправо почти на полбуквы
+/// (на сканах служебок — на 0,41–0,47 шага букв): рамки сдвигаются обратно на `CTC_LAG` шага.
 pub fn words(rec: &RecText, steps: usize, tensor_w: usize, line_w: usize, crop_w: usize, q: &Quad, rotated: bool) -> Vec<(String, [f32; 4])> {
     let bbox = |pts: &[Pt]| {
         let xs = pts.iter().map(|p| p[0]);
@@ -474,8 +480,13 @@ pub fn words(rec: &RecText, steps: usize, tensor_w: usize, line_w: usize, crop_w
     };
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
+    // Шаг букв строки в столбцах сети.
+    let pitch = match (rec.cols.first(), rec.cols.last()) {
+        (Some(a), Some(z)) => (z.1 + 1 - a.0) as f32 / rec.text.len() as f32,
+        _ => 0.0,
+    };
     let col_x = |t: usize| -> f32 {
-        let x = t as f32 * tensor_w as f32 / steps as f32;
+        let x = (t as f32 - CTC_LAG * pitch).max(0.0) * tensor_w as f32 / steps as f32;
         (x * crop_w as f32 / line_w as f32).clamp(0.0, crop_w as f32) / crop_w.max(1) as f32
     };
     let on_quad = |f0: f32, f1: f32| -> [f32; 4] {
@@ -626,8 +637,9 @@ mod tests {
         let w = words(&rec, 10, 100, 50, 100, &q, false);
         assert_eq!(w.len(), 2);
         assert_eq!(w[0].0, "аб");
-        assert_eq!(w[0].1.map(|v| v.round()), [10.0, 20.0, 80.0, 18.0]);
+        // Шаг букв — 5 столбцов на 4 буквы; рамки сдвинуты влево на 0,45 шага (0,5625 столбца).
+        assert_eq!(w[0].1.map(|v| v.round()), [10.0, 20.0, 58.0, 16.0]);
         assert_eq!(w[1].0, "в");
-        assert_eq!(w[1].1.map(|v| v.round()), [130.0, 32.0, 80.0, 18.0]);
+        assert_eq!(w[1].1.map(|v| v.round()), [108.0, 30.0, 80.0, 18.0]);
     }
 }

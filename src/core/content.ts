@@ -284,18 +284,33 @@ export function withoutOcrLayer<T>(doc: mupdf.PDFDocument, page: mupdf.PDFPage, 
   return result;
 }
 
-/** Убрать распознанный слой, добавленный этой программой. Возвращает число удалённых потоков. */
+/**
+ * Убрать распознанный слой, добавленный этой программой. Шрифты этой программы, которыми писался
+ * только он, уходят из ресурсов страницы: иначе новый слой встроил бы шрифт второй раз, а старый
+ * остался бы в файле. Возвращает число удалённых потоков.
+ */
 export function removeOcrLayer(doc: mupdf.PDFDocument, page: mupdf.PDFPage): number {
   const pageObj = page.getObject();
   const contents = pageObj.get("Contents");
   if (!contents.isArray()) return 0;
   const kept = doc.newArray();
+  const names = new Set<string>();
   let removed = 0;
   contents.forEach((v) => {
-    if (isOcrStream(v)) removed++;
-    else kept.push(v);
+    if (!isOcrStream(v)) return void kept.push(v);
+    removed++;
+    for (const m of v.readStream().asString().matchAll(/\/(PEF\d+)\s+[\d.]+\s+Tf/g)) names.add(m[1]);
   });
-  if (removed > 0) pageObj.put("Contents", kept);
+  if (removed === 0) return 0;
+  pageObj.put("Contents", kept);
+  const fonts = pageObj.get("Resources").get("Font");
+  if (names.size > 0 && fonts.isDictionary()) {
+    let rest = "";
+    kept.forEach((v) => {
+      if (v.isStream()) rest += v.readStream().asString() + " ";
+    });
+    for (const name of names) if (!new RegExp(`/${name}\\s`).test(rest)) fonts.delete(name);
+  }
   return removed;
 }
 

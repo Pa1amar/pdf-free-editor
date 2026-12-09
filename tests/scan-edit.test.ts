@@ -1,9 +1,10 @@
 import * as mupdf from "mupdf";
 import { readFileSync } from "node:fs";
+import { deflateSync, inflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { PdfEditor } from "../src/core/editor";
 import type { OcrResult, Rect } from "../src/core/types";
-import { jpegQuality, wordsInk, type ScanLook } from "../src/core/scan-edit";
+import { jpegQuality, layoutLine, wordsInk, type LayoutWord, type ScanLook } from "../src/core/scan-edit";
 import { diffWords } from "../src/core/word-diff";
 import { dumpPng, nodeFonts } from "./fixtures";
 
@@ -118,6 +119,48 @@ describe("цвет чернил слова", () => {
   });
 });
 
+describe("раскладка строки после правки", () => {
+  const words = (...spans: [number, number][]): LayoutWord[] => spans.map(([left, right]) => ({ left, right, fixed: false }));
+  const line = words([0, 10], [14, 24], [28, 38]);
+  const wide: [number, number] = [-100, 100];
+
+  it("длинное слово сдвигает следующие, короткое — подтягивает", () => {
+    expect(layoutLine(line, [{ from: 1, to: 2, width: 18 }], 4, "left", wide)).toEqual({ shifts: [0, 0, 8], runs: [{ x: 14, scale: 1 }] });
+    expect(layoutLine(line, [{ from: 1, to: 2, width: 4 }], 4, "left", wide).shifts).toEqual([0, 0, -6]);
+  });
+
+  it("небольшая разница ширины уходит в пробел", () => {
+    expect(layoutLine(line, [{ from: 1, to: 2, width: 11 }], 4, "left", wide).shifts).toEqual([0, 0, 0]);
+  });
+
+  it("вставка и удаление", () => {
+    expect(layoutLine(line, [{ from: 1, to: 1, width: 8 }], 4, "left", wide)).toEqual({ shifts: [0, 12, 12], runs: [{ x: 14, scale: 1 }] });
+    expect(layoutLine(line, [{ from: 1, to: 2, width: 0 }], 4, "left", wide)).toEqual({ shifts: [0, 0, -14], runs: [null] });
+  });
+
+  it("слово за широким промежутком стоит, пока в него не упрётся текст", () => {
+    const columns = words([0, 10], [14, 24], [60, 70]);
+    expect(layoutLine(columns, [{ from: 1, to: 2, width: 18 }], 4, "left", wide).shifts).toEqual([0, 0, 0]);
+    expect(layoutLine(columns, [{ from: 1, to: 2, width: 50 }], 4, "left", wide).shifts).toEqual([0, 0, 8]);
+  });
+
+  it("строка вправо растёт влево, по центру — в обе стороны", () => {
+    expect(layoutLine(line, [{ from: 1, to: 2, width: 18 }], 4, "right", wide)).toEqual({ shifts: [-8, 0, 0], runs: [{ x: 6, scale: 1 }] });
+    expect(layoutLine(line, [{ from: 1, to: 2, width: 18 }], 4, "center", wide)).toEqual({ shifts: [-4, 0, 4], runs: [{ x: 10, scale: 1 }] });
+  });
+
+  it("у края текста новое слово сжимается", () => {
+    const lay = layoutLine(line, [{ from: 1, to: 2, width: 14 }], 4, "left", [0, 40]);
+    expect(lay.shifts).toEqual([0, 0, 0]);
+    expect(lay.runs[0]!.scale).toBeCloseTo(12 / 14, 3);
+  });
+
+  it("слово, слитое с подписью, не двигается: новое сжимается до места", () => {
+    const signed = [...line.slice(0, 2), { ...line[2], fixed: true }];
+    expect(layoutLine(signed, [{ from: 1, to: 2, width: 18 }], 4, "left", wide)).toEqual({ shifts: [0, 0, 0], runs: [{ x: 14, scale: 0.7 }] });
+  });
+});
+
 describe("строки распознанного слоя", () => {
   it("правятся целиком, а не по слову", async () => {
     const ed = await recognized();
@@ -176,6 +219,44 @@ describe("правка текста на скане", () => {
     dumpPng(saved, 0, "scan-edit");
   });
 
+  it("JPEG, обёрнутый ещё и в FlateDecode, пересохраняется с прежним качеством", async () => {
+    // Так кладут фон скана копиры: JPEG внутри FlateDecode.
+    const doc = new mupdf.PDFDocument(SCAN);
+    doc
+      .loadPage(0)
+      .getObject()
+      .get("Resources")
+      .get("XObject")
+      .forEach((ref) => {
+        if (ref.resolve().get("Width").asNumber() < 1000) return;
+        ref.writeRawStream(deflateSync(ref.readRawStream().asUint8Array()));
+        const filters = doc.newArray();
+        filters.push(doc.newName("FlateDecode"));
+        filters.push(doc.newName("DCTDecode"));
+        ref.resolve().put("Filter", filters);
+      });
+    const wrapped = doc.saveToBuffer("").asUint8Array().slice();
+    const ed = new PdfEditor(nodeFonts);
+    ed.open(wrapped);
+    await ed.applyOcr([{ page: 0, image: { scale: 200 / 72, originX: 0, originY: 0 }, result: OCR }]);
+    await ed.replaceLine(0, line(ed, "Счёт на оплату").id, "Счёт на оплату № 246 от 3 декабря 2026 г.", { serif: false, bold: true });
+    const after = new mupdf.PDFDocument(ed.save());
+    let quality: number | null = null;
+    after
+      .loadPage(0)
+      .getObject()
+      .get("Resources")
+      .get("XObject")
+      .forEach((ref) => {
+        if (ref.resolve().get("Width").asNumber() < 1000) return;
+        expect(ref.resolve().get("Filter").toString()).toBe("[/FlateDecode/DCTDecode]");
+        quality = jpegQuality(new Uint8Array(inflateSync(ref.readRawStream().asUint8Array())));
+      });
+    expect(quality).toBe(jpegQuality(new mupdf.PDFDocument(SCAN).loadPage(0).getObject().get("Resources").get("XObject").get("Im0").readRawStream().asUint8Array()));
+    // Обёртка FlateDecode вернулась: файл не растёт в разы.
+    expect(ed.save().length).toBeLessThan(wrapped.length * 1.4);
+  });
+
   it("жирность новых слов — как у заменяемых", async () => {
     // Тёмных точек в изменённой области после правки: у жирного шрифта их заметно больше.
     const ink = async (start: string, text: string, bold: boolean | null) => {
@@ -216,6 +297,19 @@ describe("правка текста на скане", () => {
     expect(area[0]).toBeGreaterThan(385);
     ed.undo();
     expect(changedArea(before.pixels, render(ed).pixels, before.width, 2)).toBeNull();
+  });
+
+  it("правка распознанного файла в новом сеансе не встраивает шрифт слоя второй раз", async () => {
+    const ed = new PdfEditor(nodeFonts);
+    ed.open((await recognized()).save());
+    await ed.replaceLine(0, line(ed, "Счёт на оплату").id, "Счёт на оплату № 246 от 3 декабря 2026 г.", { serif: false, bold: true });
+    await ed.replaceLine(0, line(ed, "Итого").id, "Итого: 131 500,00 руб.", null);
+    const doc = new mupdf.PDFDocument(ed.save());
+    const embedded = Array.from({ length: doc.countObjects() - 1 }, (_, i) => doc.newIndirect(i + 1).resolve()).filter(
+      (obj) => obj.isDictionary() && !obj.get("FontFile2").isNull(),
+    );
+    expect(embedded.length).toBe(1);
+    expect(ed.pageText(0)).toContain("Итого: 131 500,00 руб.");
   });
 
   it("повторное распознавание после правки скана не удваивает текст", async () => {
