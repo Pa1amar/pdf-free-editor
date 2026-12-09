@@ -1,6 +1,6 @@
 [package]
 name = "pdf-free-editor"
-version = "0.1.1"
+version = "0.2.0"
 description = "PDF Free Editor — редактор PDF с распознаванием сканов"
 license = "AGPL-3.0-or-later"
 edition = "2021"
@@ -12,6 +12,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 windows = { version = "0.62", features = [
   "Foundation",
   "Foundation_Collections",
@@ -21,8 +22,19 @@ windows = { version = "0.62", features = [
   "Security_Cryptography",
   "Storage_Streams",
   "Win32_Graphics_Dxgi",
+  "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
   "Win32_System_SystemInformation",
+  "Web_Http",
+  "Web_Http_Filters",
+  "Web_Http_Headers",
 ] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "directml", "api-24"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+windows-future = "0.3"
 
 [profile.release]
 codegen-units = 1
@@ -30,6 +42,3 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
-
-[dev-dependencies]
-serde_json = "1"

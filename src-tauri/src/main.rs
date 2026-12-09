@@ -4,10 +4,19 @@
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::ipc::{Channel, InvokeBody, Request, Response};
+use tauri::State;
 
 mod ocr;
+mod ocr_gpu;
+mod ocr_install;
+mod ocr_module;
+mod ocr_worker;
+mod ppocr;
+mod ppocr_engine;
 
 fn describe(path: &str, e: std::io::Error) -> String {
     match e.kind() {
@@ -96,10 +105,10 @@ fn ocr_capabilities() -> ocr::Capabilities {
     ocr::capabilities()
 }
 
-/// Распознать страницу встроенным OCR Windows.
-/// Тело: [ширина u32 LE][высота u32 LE][длина языка u32 LE][язык UTF-8][пиксели Gray8].
+/// Распознать страницу. Тело: [ширина u32 LE][высота u32 LE][длина способа u32 LE][способ UTF-8][пиксели Gray8].
+/// Способ: «windows:<язык>» — встроенный OCR Windows, «ppocr:auto» или «ppocr:accurate» — PP-OCRv6.
 #[tauri::command]
-async fn ocr_recognize(request: Request<'_>) -> Result<ocr::Page, String> {
+async fn ocr_recognize(request: Request<'_>, service: State<'_, Arc<ocr_worker::Service>>) -> Result<ocr::Page, String> {
     let InvokeBody::Raw(body) = request.body() else {
         return Err("Неверный формат данных для распознавания.".into());
     };
@@ -109,12 +118,84 @@ async fn ocr_recognize(request: Request<'_>) -> Result<ocr::Page, String> {
         let lang = std::str::from_utf8(body.get(12..12 + len)?).ok()?.to_string();
         Some((w, h, lang, body.get(12 + len..)?.to_vec()))
     })();
-    let Some((width, height, lang, pixels)) = parsed else {
+    let Some((width, height, method, pixels)) = parsed else {
         return Err("Неверный формат данных для распознавания.".into());
     };
-    tauri::async_runtime::spawn_blocking(move || ocr::recognize(&pixels, width, height, &lang))
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || match method.split_once(':') {
+        Some(("windows", lang)) => ocr::recognize(&pixels, width, height, lang),
+        Some(("ppocr", mode)) => service.recognize(mode.parse()?, width, height, &pixels),
+        _ => Err(format!("Неизвестный способ распознавания: {method}")),
+    })
         .await
         .map_err(|e| format!("Ошибка распознавания: {e}"))?
+}
+
+/// Чем будет распознавать способ `mode` («auto» или «accurate»), например «PP-OCRv6, видеокарта …».
+/// Первый вызов проверяет видеокарту — это может занять несколько секунд.
+#[tauri::command]
+async fn ocr_prepare(mode: String, service: State<'_, Arc<ocr_worker::Service>>) -> Result<String, String> {
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.prepare(mode.parse()?))
+        .await
+        .map_err(|e| format!("Ошибка подготовки распознавания: {e}"))?
+}
+
+/// Освободить память процесса распознавания, когда распознавание закончено.
+#[tauri::command]
+async fn ocr_release(service: State<'_, Arc<ocr_worker::Service>>) -> Result<(), String> {
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.shutdown()).await.map_err(|e| e.to_string())
+}
+
+/// Прервать распознавание текущей страницы (только PP-OCRv6: OCR Windows работает секунды).
+#[tauri::command]
+fn ocr_cancel(service: State<'_, Arc<ocr_worker::Service>>) {
+    service.cancel();
+}
+
+/// Установка модуля распознавания: флаг отмены и защита от двух установок сразу.
+#[derive(Default)]
+struct ModuleInstall {
+    cancel: AtomicBool,
+    running: AtomicBool,
+}
+
+/// Установить модуль точного распознавания: из zip-архива `path` или скачать (path = null).
+/// Возвращает папку установленного модуля.
+#[tauri::command]
+async fn ocr_module_install(
+    path: Option<String>,
+    on_progress: Channel<ocr_install::Progress>,
+    service: State<'_, Arc<ocr_worker::Service>>,
+    install: State<'_, Arc<ModuleInstall>>,
+) -> Result<String, String> {
+    if install.running.swap(true, Ordering::SeqCst) {
+        return Err("Модуль уже устанавливается.".into());
+    }
+    install.cancel.store(false, Ordering::SeqCst);
+    let (service, state) = (service.inner().clone(), install.inner().clone());
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        // Процесс распознавания держит файлы модуля открытыми.
+        service.shutdown();
+        let progress = |p: ocr_install::Progress| {
+            let _ = on_progress.send(p);
+        };
+        match path {
+            Some(zip) => ocr_install::install_zip(Path::new(&zip), &progress, &state.cancel),
+            None => ocr_install::download_and_install(&progress, &state.cancel),
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка установки модуля: {e}"))
+    .and_then(|r| r);
+    install.running.store(false, Ordering::SeqCst);
+    result.map(|dir| dir.display().to_string())
+}
+
+#[tauri::command]
+fn ocr_module_cancel(install: State<'_, Arc<ModuleInstall>>) {
+    install.cancel.store(true, Ordering::SeqCst);
 }
 
 /// PDF из командной строки — для «Открыть с помощью» и перетаскивания на значок программы.
@@ -126,7 +207,14 @@ fn initial_file() -> Option<String> {
 }
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some(ocr_worker::WORKER_ARG) => std::process::exit(ocr_worker::serve()),
+        Some(ocr_gpu::SELFTEST_ARG) => std::process::exit(ocr_gpu::selftest_cli()),
+        _ => {}
+    }
     tauri::Builder::default()
+        .manage(Arc::new(ocr_worker::Service::new()))
+        .manage(Arc::new(ModuleInstall::default()))
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             read_file,
@@ -134,7 +222,12 @@ fn main() {
             read_system_font,
             initial_file,
             ocr_capabilities,
-            ocr_recognize
+            ocr_recognize,
+            ocr_cancel,
+            ocr_prepare,
+            ocr_release,
+            ocr_module_install,
+            ocr_module_cancel
         ])
         .run(tauri::generate_context!())
         .expect("не удалось запустить приложение");

@@ -54,6 +54,15 @@ describe("исправление ошибок OCR", () => {
     expect(fixWords(["reference:", "lNV-2026/245,"])).toEqual(["reference:", "INV-2026/245,"]);
   });
 
+  it("украинский предлог «з» не превращает в цифру", () => {
+    const uk = ["Відповідно", "до", "наказу", "згідно", "з", "положенням"];
+    expect(fixWords(uk)).toEqual(uk);
+    expect(fixWords(["З", "повагою,"])).toEqual(["З", "повагою,"]);
+    expect(fixWords(["працює", "з", "грудня", "2026"])).toEqual(["працює", "з", "грудня", "2026"]);
+    expect(fixWords(["Наказ", "від", "з", "грудня"])).toEqual(["Наказ", "від", "3", "грудня"]);
+    expect(fixWords(["от", "З", "декабря"])).toEqual(["от", "3", "декабря"]);
+  });
+
   it("не трогает обычные слова", () => {
     const words = ["О", "поставке", "товара", "в", "срок", "Иванов", "И.", "И.", "INV-2026/245", "ООО", "оно"];
     expect(fixWords(words)).toEqual(words);
@@ -97,6 +106,24 @@ describe("разбор страниц перед распознаванием", 
   });
 });
 
+describe("скан копира со слоями (MRC)", () => {
+  it("рисуется в разрешении слоя с текстом, а не фона", () => {
+    // Фон — JPEG 150 DPI на всю страницу, текст — маска 300 DPI на её половину, логотип 600 DPI — крошечный.
+    const doc = new mupdf.PDFDocument();
+    const gray = (w: number, h: number) => {
+      const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceGray, [0, 0, w, h], false);
+      pix.clear(255);
+      return doc.addImage(new mupdf.Image(pix));
+    };
+    const res = doc.addObject({ XObject: { Bg: gray(1240, 1754), Fg: gray(2480, 1754), Logo: gray(100, 100) } });
+    const content = "q 595 0 0 842 0 0 cm /Bg Do Q q 595 0 0 421 0 421 cm /Fg Do Q q 12 0 0 12 20 20 cm /Logo Do Q";
+    doc.insertPage(-1, doc.addPage([0, 0, 595, 842], 0, res, content));
+    const ed = new PdfEditor(nodeFonts);
+    ed.open(doc.saveToBuffer("").asUint8Array().slice());
+    expect(ed.ocrImage(0).scale).toBeCloseTo(2480 / 595, 3);
+  });
+});
+
 describe("невидимый слой распознанного текста", () => {
   it("текст копируется, исправлен и совпадает с оригиналом", async () => {
     const ed = await recognizedScan();
@@ -117,6 +144,28 @@ describe("невидимый слой распознанного текста", 
     console.log(`Слов эталона найдено: ${(recall * 100).toFixed(1)}%`);
     expect(recall).toBeGreaterThan(0.95);
     dumpPng(ed.save(), 0, "ocr-scan");
+  });
+
+  it("ответ PP-OCR не «исправляет»: правила написаны под ошибки OCR Windows", async () => {
+    const ed = new PdfEditor(nodeFonts);
+    ed.open(SCAN);
+    const word = (text: string, x: number) => ({ text, x, y: 100, w: 40, h: 30 });
+    const line = { words: [word("Kpесло", 100), word("з", 160)] };
+    await ed.applyOcr([{ page: 0, image: SCAN_IMAGE, result: { angle: null, engine: "PP-OCRv6, процессор", lines: [line] } }]);
+    expect(ed.pageText(0)).toContain("Kpесло з");
+    ed.open(SCAN);
+    await ed.applyOcr([{ page: 0, image: SCAN_IMAGE, result: { angle: null, engine: "Windows", lines: [line] } }]);
+    expect(ed.pageText(0)).toContain("Кресло з");
+  });
+
+  it("повторное распознавание после правки строки не удваивает текст", async () => {
+    const ed = await recognizedScan();
+    const line = ed.textLines(0).find((l) => l.text.startsWith("Покупатель"))!;
+    await ed.replaceLine(0, line.id, "Покупатель: ООО «Ромашка»");
+    await ed.applyOcr([{ page: 0, image: SCAN_IMAGE, result: OCR }]);
+    const text = ed.pageText(0);
+    expect(text.split("Поставщик:").length - 1).toBe(1);
+    expect(text).not.toContain("Ромашка");
   });
 
   it("слой невидим: картинка страницы не меняется", async () => {

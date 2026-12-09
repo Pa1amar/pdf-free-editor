@@ -17,6 +17,19 @@ const CYR_TO_LAT: Record<string, string> = Object.fromEntries(Object.entries(LAT
 const CYR = /[а-яё]/i;
 const LAT = /[a-z]/i;
 
+const RU_MONTHS = /^(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)[,.]?$/i;
+const UK_MONTHS = /^(січня|лютого|березня|квітня|травня|червня|липня|серпня|вересня|жовтня|листопада|грудня)[,.]?$/i;
+
+/**
+ * «З» стоит на месте числа даты: перед русским месяцем (в русском «з» не слово) или перед
+ * украинским после «від» («від 3 грудня»; просто «з грудня» — это «с декабря»).
+ */
+function isDateAfter(prev: string | undefined, next: string | undefined): boolean {
+  if (next === undefined) return false;
+  if (RU_MONTHS.test(next)) return true;
+  return UK_MONTHS.test(next) && prev !== undefined && /^від$/i.test(prev);
+}
+
 function toDigits(token: string): string {
   return [...token].map((ch) => DIGIT_LOOKALIKE[ch] ?? ch).join("");
 }
@@ -47,10 +60,11 @@ function fixToken(token: string, prev: string | undefined, next: string | undefi
     return [...token].map((ch) => ({ "0": "О", O: "О", A: "А", "3": "З" })[ch] ?? ch).join("");
   }
 
-  // Одиночная «З» в русском тексте — это цифра 3 («З декабря», «наименований З,»).
-  // С точкой не трогаем: «З.» — инициал.
+  // Одиночная «З» — цифра 3, но только там, где это точно число: перед знаком препинания
+  // («наименований З,») или в дате («от З декабря», «від з грудня»). Иначе это украинский
+  // предлог «з» («згідно з наказом», «З повагою»). С точкой не трогаем: «З.» — инициал.
   const ze = /^[Зз]([,;:)]?)$/.exec(token);
-  if (ze) return "3" + ze[1];
+  if (ze && (ze[1] || isDateAfter(prev, next))) return "3" + ze[1];
 
   // Строчная «l» перед прописными латинскими — это «I»: «lNV-2026» → «INV-2026».
   if (/^l[A-Z]{2}/.test(token)) return "I" + token.slice(1);

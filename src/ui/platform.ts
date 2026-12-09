@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -27,6 +27,14 @@ export interface Gpu {
   vram_mb: number;
 }
 
+/** Ход установки модуля распознавания. */
+export interface ModuleProgress {
+  stage: "download" | "install";
+  done: number;
+  /** 0 — размер неизвестен. */
+  total: number;
+}
+
 /** Что есть на компьютере для распознавания. */
 export interface OcrCapabilities {
   /** Языки встроенного OCR Windows, например ["en-US", "ru"]. */
@@ -34,14 +42,29 @@ export interface OcrCapabilities {
   gpus: Gpu[];
   cpu_threads: number;
   ram_mb: number;
+  /** Папка модуля точного распознавания (PP-OCRv6); null — не установлен. */
+  module: string | null;
+  /** Размер архива модуля для скачивания, МБ; null — скачать нельзя, только из файла. */
+  module_download_mb: number | null;
 }
 
 export interface Platform {
   openPdf(): Promise<OpenedFile | null>;
   /** null — распознавание недоступно (обычный браузер при разработке). */
   ocrCapabilities(): Promise<OcrCapabilities | null>;
-  /** Распознать картинку встроенным OCR Windows. */
-  recognize(image: OcrImage, lang: string): Promise<OcrResult>;
+  /** Распознать картинку: method — «windows:<язык>», «ppocr:auto» или «ppocr:accurate». */
+  recognize(image: OcrImage, method: string): Promise<OcrResult>;
+  /** Чем будет распознавать PP-OCR в режиме mode; при первом вызове проверяет видеокарту. */
+  prepareOcr(mode: "auto" | "accurate"): Promise<string>;
+  /** Прервать распознавание текущей страницы. */
+  cancelOcr(): Promise<void>;
+  /** Освободить память распознавания после работы. */
+  releaseOcr(): Promise<void>;
+  /** Установить модуль из zip (zipPath) или скачать (null). Возвращает папку модуля. */
+  installOcrModule(zipPath: string | null, onProgress: (p: ModuleProgress) => void): Promise<string>;
+  cancelOcrModule(): Promise<void>;
+  /** Выбрать архив модуля распознавания. */
+  pickOcrModule(): Promise<string | null>;
   /** Сохранить текст в .txt (UTF-8) через диалог. */
   saveText(text: string, suggestedName: string): Promise<SavedFile | null>;
   copyText(text: string): Promise<void>;
@@ -114,9 +137,9 @@ const tauriPlatform: Platform = {
   ocrCapabilities() {
     return invoke<OcrCapabilities>("ocr_capabilities");
   },
-  async recognize(image, lang) {
-    // Тело: [ширина u32][высота u32][длина языка u32][язык][пиксели] — без JSON, картинка большая.
-    const l = new TextEncoder().encode(lang);
+  async recognize(image, method) {
+    // Тело: [ширина u32][высота u32][длина способа u32][способ][пиксели] — без JSON, картинка большая.
+    const l = new TextEncoder().encode(method);
     const body = new Uint8Array(12 + l.length + image.pixels.length);
     const view = new DataView(body.buffer);
     view.setUint32(0, image.width, true);
@@ -125,6 +148,27 @@ const tauriPlatform: Platform = {
     body.set(l, 12);
     body.set(image.pixels, 12 + l.length);
     return invoke<OcrResult>("ocr_recognize", body);
+  },
+  prepareOcr(mode) {
+    return invoke<string>("ocr_prepare", { mode });
+  },
+  cancelOcr() {
+    return invoke("ocr_cancel");
+  },
+  releaseOcr() {
+    return invoke("ocr_release");
+  },
+  installOcrModule(zipPath, onProgress) {
+    const channel = new Channel<ModuleProgress>();
+    channel.onmessage = onProgress;
+    return invoke<string>("ocr_module_install", { path: zipPath, onProgress: channel });
+  },
+  cancelOcrModule() {
+    return invoke("ocr_module_cancel");
+  },
+  async pickOcrModule() {
+    const path = await openDialog({ multiple: false, filters: [{ name: "Модуль распознавания", extensions: ["zip"] }] });
+    return path ?? null;
   },
   async saveText(text, suggestedName) {
     const target = await saveDialog({ defaultPath: suggestedName, filters: [{ name: "Текст", extensions: ["txt"] }] });
@@ -213,6 +257,18 @@ const browserPlatform: Platform = {
   },
   async recognize() {
     throw new Error("Распознавание доступно только в программе для Windows.");
+  },
+  async prepareOcr() {
+    throw new Error("Распознавание доступно только в программе для Windows.");
+  },
+  async cancelOcr() {},
+  async releaseOcr() {},
+  async installOcrModule() {
+    throw new Error("Модуль распознавания устанавливается только в программе для Windows.");
+  },
+  async cancelOcrModule() {},
+  async pickOcrModule() {
+    return null;
   },
   async saveText(text, suggestedName) {
     download(textBytes(text), "text/plain;charset=utf-8", suggestedName);

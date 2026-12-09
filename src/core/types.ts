@@ -42,6 +42,19 @@ export interface TextLine {
   hidden: boolean;
 }
 
+/** Как распознанная строка выглядит на скане (для поля правки). */
+export interface ScanLineLook {
+  /** Кегль, при котором буквы будут той же высоты: шрифт с засечками и без. */
+  size: { serif: number; sans: number };
+  /** Похоже ли на шрифт с засечками (по отношению высоты прописных к строчным); null — не понять. */
+  serif: boolean | null;
+  bold: boolean;
+  color: RGB;
+  /** Начало первого слова и базовая линия там, пункты. */
+  left: number;
+  baseline: number;
+}
+
 /** Результат распознавания одной картинки: слова с прямоугольниками в пикселях. */
 export interface OcrWord {
   text: string;
@@ -54,6 +67,8 @@ export interface OcrWord {
 export interface OcrResult {
   angle: number | null;
   lines: { words: OcrWord[] }[];
+  /** Чем распознано: «Windows» или «PP-OCRv6, …». */
+  engine?: string;
 }
 
 /** Страница, отрисованная для распознавания: серые пиксели и связь с координатами страницы. */

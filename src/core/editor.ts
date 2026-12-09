@@ -1,18 +1,36 @@
 import * as mupdf from "mupdf";
 import {
   fixSpaceMapping,
+  hasOcrLayer,
   insertHiddenText,
   insertImage,
   insertText,
+  measureText,
   removeOcrLayer,
   systemFontEncoder,
+  withoutOcrLayer,
   WORD_HEIGHT_EM,
+  type HiddenWord,
 } from "./content";
 import { docFontEncoder, findDocFonts, traitsFromName, type TextEncoder } from "./doc-fonts";
 import { DEFAULT_TEXT_FONT, fontCandidates, type FontProvider } from "./fonts";
 import { fitRect } from "./geometry";
 import { analyzePage, renderForOcr, toHiddenLines } from "./ocr";
-import { extractLines, redactLine, type LineData } from "./text-edit";
+import {
+  analyzeScanLine,
+  baselineAt,
+  drawScanText,
+  eraseScanWords,
+  looksSerif,
+  scanFontFile,
+  scanFontSize,
+  wordsBold,
+  wordsInk,
+  type ScanRun,
+  type ScanStyle,
+} from "./scan-edit";
+import { extractLines, redactLine, type LineData, type LineWord } from "./text-edit";
+import { diffWords, type WordChange } from "./word-diff";
 import {
   EditorError,
   PasswordRequiredError,
@@ -27,10 +45,49 @@ import {
   type RenderResult,
   type RGB,
   type Rotation,
+  type ScanLineLook,
   type TextLine,
 } from "./types";
 
 const SAVE_OPTIONS = "garbage=compact,compress";
+
+const hiddenWord = ({ text, rect }: HiddenWord): HiddenWord => ({ text, rect });
+
+/**
+ * Слова распознанной строки после правки только распознанного текста: неизменённые остаются
+ * на месте, новые делят место заменённых пропорционально ширине (вставленные — после соседа).
+ */
+function recognizedWords(font: mupdf.Font, old: LineWord[], next: string[], changes: WordChange[]): HiddenWord[] {
+  const [, y0, , y1] = old[0].rect;
+  const size = (y1 - y0) / WORD_HEIGHT_EM;
+  const space = measureText(font, " ", size);
+  const words: HiddenWord[] = [];
+  let k = 0;
+  for (const c of changes) {
+    for (; k < c.from; k++) words.push(hiddenWord(old[k]));
+    const tokens = next.slice(c.nfrom, c.nto);
+    if (tokens.length > 0) {
+      const widths = tokens.map((t) => measureText(font, t, size));
+      const natural = widths.reduce((a, b) => a + b, 0) + space * (tokens.length - 1);
+      let from: number;
+      let scale = 1;
+      if (c.from < c.to) {
+        from = old[c.from].rect[0];
+        scale = (old[c.to - 1].rect[2] - from) / natural;
+      } else {
+        from = c.from > 0 ? old[c.from - 1].rect[2] + space : old[0].rect[0] - space - natural;
+      }
+      let x = from;
+      tokens.forEach((text, i) => {
+        words.push({ text, rect: [x, y0, x + widths[i] * scale, y1] });
+        x += (widths[i] + space) * scale;
+      });
+    }
+    k = c.to;
+  }
+  for (; k < old.length; k++) words.push(hiddenWord(old[k]));
+  return words;
+}
 
 function toBytes(buf: mupdf.Buffer): Uint8Array {
   const out = buf.asUint8Array().slice();
@@ -401,7 +458,7 @@ export class PdfEditor {
   textLines(pageIndex: number): TextLine[] {
     const page = this.loadPage(pageIndex);
     try {
-      return extractLines(page).map(({ flags: _flags, ...line }) => line);
+      return extractLines(page).map(({ flags: _flags, words: _words, ...line }) => line);
     } finally {
       page.destroy();
     }
@@ -410,40 +467,168 @@ export class PdfEditor {
   /**
    * Заменить строку lineId (из последнего textLines) новым текстом; пустой текст удаляет строку.
    * Текст пишется шрифтом самого документа, если в нём есть все символы; иначе — похожим шрифтом Windows.
+   * Строку распознанного слоя скана: со scan — меняется и сам скан, без него — только распознанный текст.
    */
-  async replaceLine(pageIndex: number, lineId: number, newText: string): Promise<void> {
+  async replaceLine(pageIndex: number, lineId: number, newText: string, scan: ScanStyle | null = null): Promise<void> {
     const before = this.findLine(pageIndex, lineId);
     if (!before.horizontal) {
       throw new EditorError("Эту строку нельзя изменить: текст повёрнут или вертикальный.");
     }
+    if (before.hidden) return this.replaceRecognizedLine(pageIndex, before, newText, scan);
     const wanted = newText.trim() !== "";
-    const own = wanted && !before.hidden && this.withPage(pageIndex, (page) => this.ownFont(page, pageIndex, before, newText) !== null);
+    const own = wanted && this.withPage(pageIndex, (page) => this.ownFont(page, pageIndex, before, newText) !== null);
     const system = wanted && !own ? await this.loadFont(this.replacementFonts(pageIndex, before)) : null;
 
-    this.op(before.hidden ? "Исправление распознанного текста" : "Правка текста", (doc) => {
+    this.op("Правка текста", (doc) => {
       const line = this.findLine(pageIndex, lineId);
       if (line.text !== before.text) throw new EditorError("Строка изменилась, попробуйте ещё раз.");
       const page = this.loadPage(pageIndex);
-      // Шрифт ищется до удаления строки: удаление может убрать его из ресурсов страницы.
-      const docFont = own ? this.ownFont(page, pageIndex, line, newText) : null;
-      if (own && !docFont) throw new EditorError("Строка изменилась, попробуйте ещё раз.");
-      redactLine(page, line);
-      if (docFont) {
-        insertText(doc, page, docFont.ref, docFont.encode, newText, line.origin, line.size, line.color);
-      } else if (system) {
-        const ref = this.fontRef(doc, system.file, system.font);
-        if (line.hidden) {
-          // Скан не меняется: заменяем только невидимый текст на том же месте и той же ширины.
-          const [x0, , x1] = line.bbox;
-          const [, baseline] = line.origin;
-          const rect: Rect = [x0, baseline - line.size * WORD_HEIGHT_EM, x1, baseline];
-          insertHiddenText(doc, page, system.font, ref, [[{ text: newText.trim(), rect }]]);
+      try {
+        // Шрифт ищется до удаления строки: удаление может убрать его из ресурсов страницы.
+        const docFont = own ? this.ownFont(page, pageIndex, line, newText) : null;
+        if (own && !docFont) throw new EditorError("Строка изменилась, попробуйте ещё раз.");
+        withoutOcrLayer(doc, page, () => {
+          redactLine(page, line);
+          if (docFont) {
+            insertText(doc, page, docFont.ref, docFont.encode, newText, line.origin, line.size, line.color);
+          } else if (system) {
+            const ref = this.fontRef(doc, system.file, system.font);
+            insertText(doc, page, ref, systemFontEncoder(system.font), newText, line.origin, line.size, line.color);
+          }
+        });
+      } finally {
+        page.destroy();
+      }
+    });
+  }
+
+  /** Как распознанная строка выглядит на скане — для поля правки; null — на скане она не найдена. */
+  scanLineLook(pageIndex: number, lineId: number): ScanLineLook | null {
+    return this.withPage(pageIndex, (page) => {
+      const line = extractLines(page)[lineId];
+      if (!line?.hidden) return null;
+      const words = line.words.filter((w) => w.hidden);
+      const look = analyzeScanLine(page, words);
+      if (!look) return null;
+      const left = look.spans.find((span) => span !== null)?.[0] ?? line.bbox[0];
+      return {
+        size: { serif: scanFontSize(look, true), sans: scanFontSize(look, false) },
+        serif: looksSerif(look),
+        bold: look.bold,
+        color: look.ink,
+        left,
+        baseline: baselineAt(look, left),
+      };
+    });
+  }
+
+  /**
+   * Правка строки распознанного слоя. Меняются только изменённые слова: остальные остаются
+   * на своих местах и в слое, и на скане.
+   */
+  private async replaceRecognizedLine(pageIndex: number, before: LineData, newText: string, scan: ScanStyle | null): Promise<void> {
+    const hiddenFont = await this.loadFont([DEFAULT_TEXT_FONT]);
+    // Жирный или нет, может решиться только по скану — загружаются оба начертания.
+    const scanFonts = scan
+      ? {
+          regular: (await this.loadFont([scanFontFile(scan.serif, false)])).font,
+          bold: (await this.loadFont([scanFontFile(scan.serif, true)])).font,
+        }
+      : null;
+    this.op(scan ? "Правка скана" : "Исправление распознанного текста", (doc) => {
+      const page = this.loadPage(pageIndex);
+      try {
+        const lines = extractLines(page);
+        const line = lines[before.id];
+        if (!line || line.text !== before.text) throw new EditorError("Строка изменилась, попробуйте ещё раз.");
+        const old = line.words.filter((w) => w.hidden);
+        const next = newText.trim().split(/\s+/).filter(Boolean);
+        const changes = diffWords(
+          old.map((w) => w.text),
+          next,
+        );
+        if (changes.length === 0) return;
+        const words =
+          scan && scanFonts
+            ? this.editScanWords(doc, page, scanFonts, scan, old, next, changes)
+            : recognizedWords(hiddenFont.font, old, next, changes);
+        const ref = this.fontRef(doc, hiddenFont.file, hiddenFont.font);
+        if (hasOcrLayer(page)) {
+          // Слой этой программы пишется заново целиком: redaction слил бы его с остальным содержимым.
+          const rows = lines.map((l) => (l === line ? words : l.words.filter((w) => w.hidden).map(hiddenWord)));
+          removeOcrLayer(doc, page);
+          insertHiddenText(doc, page, hiddenFont.font, ref, rows);
         } else {
-          insertText(doc, page, ref, systemFontEncoder(system.font), newText, line.origin, line.size, line.color);
+          // Слой распознан другой программой — строку из него убираем точечно.
+          redactLine(page, line);
+          insertHiddenText(doc, page, hiddenFont.font, ref, [words]);
+        }
+      } finally {
+        page.destroy();
+      }
+    });
+  }
+
+  /** Стереть изменённые слова на скане и нарисовать новые. Возвращает слова строки для распознанного слоя. */
+  private editScanWords(
+    doc: mupdf.PDFDocument,
+    page: mupdf.PDFPage,
+    fonts: { regular: mupdf.Font; bold: mupdf.Font },
+    style: ScanStyle,
+    old: LineWord[],
+    next: string[],
+    changes: WordChange[],
+  ): HiddenWord[] {
+    const analyzed = analyzeScanLine(page, old);
+    if (!analyzed) {
+      throw new EditorError("Не удалось найти эту строку на скане. Выберите «Только текст» — изменится только распознанный текст.");
+    }
+    // Новые слова — цветом и жирностью заменяемых (у вставки — соседних): в строке бывают
+    // жирная дата или номер, вписанный от руки синей ручкой.
+    const erased = changes.flatMap((c) => Array.from({ length: c.to - c.from }, (_, i) => c.from + i));
+    const nearby = erased.length > 0 ? erased : changes.flatMap((c) => [c.from - 1, c.from]).filter((k) => k >= 0 && k < old.length);
+    const look = { ...analyzed, ink: wordsInk(analyzed, nearby) ?? analyzed.ink };
+    const font = (style.bold ?? wordsBold(look, nearby) ?? look.bold) ? fonts.bold : fonts.regular;
+    const size = scanFontSize(look, style.serif);
+    // Насколько шрифт скана шире или уже выбранного — по словам, найденным на скане.
+    let inkWidth = 0;
+    let fontWidth = 0;
+    old.forEach((word, k) => {
+      const span = look.spans[k];
+      if (!span) return;
+      inkWidth += span[1] - span[0];
+      fontWidth += measureText(font, word.text, size);
+    });
+    const stretch = fontWidth > 0 ? Math.min(1.2, Math.max(0.8, inkWidth / fontWidth)) : 1;
+    const space = measureText(font, " ", size) * stretch;
+    const left = (k: number) => look.spans[k]?.[0] ?? old[k].rect[0];
+    const right = (k: number) => look.spans[k]?.[1] ?? old[k].rect[2];
+    const [, y0, , y1] = old[0].rect;
+
+    const monochrome = eraseScanWords(doc, page, look, erased);
+    const runs: ScanRun[] = [];
+    const words: HiddenWord[] = [];
+    let k = 0;
+    for (const c of changes) {
+      for (; k < c.from; k++) words.push(hiddenWord(old[k]));
+      const tokens = next.slice(c.nfrom, c.nto);
+      if (tokens.length > 0) {
+        const text = tokens.join(" ");
+        const width = measureText(font, text, size) * stretch;
+        const x = c.from < c.to ? left(c.from) : c.from > 0 ? right(c.from - 1) + space : left(0) - space - width;
+        runs.push({ text, x });
+        let cx = x;
+        for (const token of tokens) {
+          const w = measureText(font, token, size) * stretch;
+          words.push({ text: token, rect: [cx, y0, cx + w, y1] });
+          cx += w + space;
         }
       }
-      page.destroy();
-    });
+      k = c.to;
+    }
+    for (; k < old.length; k++) words.push(hiddenWord(old[k]));
+    drawScanText(doc, page, font, runs, size, stretch, look, monochrome);
+    return words;
   }
 
   /**

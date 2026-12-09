@@ -1,5 +1,6 @@
 import * as Comlink from "comlink";
 import { PdfEditor } from "../core/editor";
+import type { ScanStyle } from "../core/scan-edit";
 import type { Point, Rect, RGB } from "../core/types";
 
 type FontLoader = (file: string) => Promise<Uint8Array | null>;
@@ -54,6 +55,7 @@ const api = {
   },
   annotations: (page: number) => editor.annotations(page),
   textLines: (page: number) => editor.textLines(page),
+  scanLineLook: (page: number, lineId: number) => editor.scanLineLook(page, lineId),
 
   undo() {
     editor.undo();
@@ -107,8 +109,8 @@ const api = {
     editor.addImage(page, rect, bytes);
     return state();
   },
-  async replaceLine(page: number, lineId: number, text: string) {
-    await editor.replaceLine(page, lineId, text);
+  async replaceLine(page: number, lineId: number, text: string, scan: ScanStyle | null) {
+    await editor.replaceLine(page, lineId, text, scan);
     return state();
   },
 

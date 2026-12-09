@@ -40,9 +40,15 @@ export interface AppState {
   /** Открыт диалог «Распознать текст». */
   ocrDialog: boolean;
   /** Идёт распознавание: сколько страниц готово; cancel — пользователь нажал «Остановить». */
-  ocrProgress: { done: number; total: number; cancel: boolean } | null;
+  /** engine — чем распознаётся, для подписи. */
+  ocrProgress: { done: number; total: number; cancel: boolean; engine?: string } | null;
   /** Окно с текстом страницы. */
   textView: { page: number; text: string } | null;
+  /**
+   * Правка строк скана: visible — менять и сам скан (иначе только распознанный текст);
+   * serif — шрифт, когда по скану не понять, с засечками он или без.
+   */
+  scanEdit: { visible: boolean; serif: boolean };
 }
 
 export const useStore = create<AppState>(() => ({
@@ -64,6 +70,7 @@ export const useStore = create<AppState>(() => ({
   ocrDialog: false,
   ocrProgress: null,
   textView: null,
+  scanEdit: { visible: true, serif: true },
 }));
 
 export const set = useStore.setState;

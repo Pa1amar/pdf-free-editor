@@ -1,17 +1,18 @@
 //! Распознавание текста встроенным OCR Windows (Windows.Media.Ocr) и сведения о железе
 //! для выбора способа распознавания.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use windows::core::HSTRING;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 /// Слово: текст и прямоугольник в пикселях изображения.
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct Word {
     pub text: String,
     pub x: f64,
@@ -20,24 +21,33 @@ pub struct Word {
     pub h: f64,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct Line {
     pub words: Vec<Word>,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct Page {
     /// Угол перекоса текста в градусах, если OCR его определил.
     pub angle: Option<f64>,
     pub lines: Vec<Line>,
+    /// Чем распознано, для подписи в программе.
+    #[serde(default)]
+    pub engine: String,
 }
 
 #[derive(Serialize, Debug)]
 pub struct Gpu {
+    /// Номер адаптера в DXGI (его же ждёт DirectML).
+    pub index: u32,
     pub name: String,
     /// "nvidia", "amd", "intel" или "other".
     pub vendor: String,
     pub vram_mb: u64,
+    /// Версия драйвера, например "32.0.15.6094".
+    pub driver: String,
+    /// Модель видеокарты и драйвер: результат самопроверки действителен, пока они те же.
+    pub key: String,
 }
 
 #[derive(Serialize, Debug)]
@@ -47,6 +57,10 @@ pub struct Capabilities {
     pub gpus: Vec<Gpu>,
     pub cpu_threads: usize,
     pub ram_mb: u64,
+    /// Папка установленного модуля точного распознавания (PP-OCRv6).
+    pub module: Option<String>,
+    /// Размер архива модуля для скачивания; None — скачать нельзя (только из файла).
+    pub module_download_mb: Option<u64>,
 }
 
 pub fn languages() -> Vec<String> {
@@ -84,7 +98,14 @@ pub fn gpus() -> Vec<Gpu> {
             0x8086 => "intel",
             _ => "other",
         };
+        // Версия пользовательской части драйвера: четыре числа по 16 бит.
+        let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+            .map(|v| format!("{}.{}.{}.{}", (v >> 48) & 0xffff, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff))
+            .unwrap_or_default();
         out.push(Gpu {
+            index: i,
+            key: format!("{:04x}:{:04x}:{driver}", desc.VendorId, desc.DeviceId),
+            driver,
             name: String::from_utf16_lossy(&desc.Description[..len]).trim().to_string(),
             vendor: vendor.into(),
             vram_mb: (desc.DedicatedVideoMemory as u64) / (1024 * 1024),
@@ -110,6 +131,11 @@ pub fn capabilities() -> Capabilities {
         gpus: gpus(),
         cpu_threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
         ram_mb: ram_mb(),
+        module: crate::ocr_module::find().map(|m| m.dir.display().to_string()),
+        module_download_mb: crate::ocr_module::manifest()
+            .url
+            .as_ref()
+            .map(|_| crate::ocr_module::manifest().zip_size.unwrap_or(0).div_ceil(1 << 20)),
     }
 }
 
@@ -147,7 +173,7 @@ pub fn recognize_bitmap(bitmap: &SoftwareBitmap, lang: &str) -> Result<Page, Str
             lines.push(Line { words });
         }
     }
-    Ok(Page { angle, lines })
+    Ok(Page { angle, lines, engine: "Windows".into() })
 }
 
 /// Распознать изображение в оттенках серого (1 байт на пиксель, без выравнивания строк).

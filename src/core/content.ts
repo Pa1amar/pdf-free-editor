@@ -16,7 +16,7 @@ function pageToPdf(page: mupdf.PDFPage): mupdf.Matrix {
 }
 
 /** Собственный словарь ресурсов страницы (копия унаследованного, если своего нет). */
-function ownResources(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject): mupdf.PDFObject {
+export function ownResources(doc: mupdf.PDFDocument, pageObj: mupdf.PDFObject): mupdf.PDFObject {
   let res = pageObj.get("Resources");
   if (res.isNull()) {
     const inherited = pageObj.getInheritable("Resources");
@@ -225,6 +225,63 @@ function isOcrStream(obj: mupdf.PDFObject): boolean {
   } catch {
     return false;
   }
+}
+
+/** Есть ли на странице распознанный слой этой программы. */
+export function hasOcrLayer(page: mupdf.PDFPage): boolean {
+  const contents = page.getObject().get("Contents");
+  let found = false;
+  if (contents.isArray()) contents.forEach((v) => void (found ||= isOcrStream(v)));
+  return found;
+}
+
+/**
+ * Выполнить fn, пока распознанного слоя нет в содержимом страницы, и вернуть слой обратно.
+ * Redaction MuPDF переписывает содержимое страницы одним потоком: без этого слой слился бы
+ * с остальным содержимым и повторное распознавание не смогло бы его заменить.
+ */
+export function withoutOcrLayer<T>(doc: mupdf.PDFDocument, page: mupdf.PDFPage, fn: () => T): T {
+  const pageObj = page.getObject();
+  const contents = pageObj.get("Contents");
+  const layer: mupdf.PDFObject[] = [];
+  if (contents.isArray()) contents.forEach((v) => void (isOcrStream(v) && layer.push(v)));
+  if (layer.length === 0) return fn();
+
+  // Шрифты слоя: после redaction их может не оказаться в ресурсах страницы или имя займёт другой шрифт.
+  const fontsBefore = new Map<string, mupdf.PDFObject>();
+  const fontDict = ownResources(doc, pageObj).get("Font");
+  if (fontDict.isDictionary()) fontDict.forEach((v, k) => void fontsBefore.set(String(k), v));
+  const used = new Set<string>();
+  for (const stream of layer) {
+    for (const m of stream.readStream().asString().matchAll(/\/(\S+)\s+[\d.]+\s+Tf/g)) used.add(m[1]);
+  }
+
+  removeOcrLayer(doc, page);
+  const result = fn();
+
+  const fonts = subDict(doc, ownResources(doc, pageObj), "Font");
+  const renames = new Map<string, string>();
+  for (const name of used) {
+    const ref = fontsBefore.get(name);
+    if (!ref) continue;
+    const now = fonts.get(name);
+    if (now.isNull()) fonts.put(name, ref);
+    else if (!(now.isIndirect() && ref.isIndirect() && now.asIndirect() === ref.asIndirect())) renames.set(name, resourceName(fonts, ref, "PEF"));
+  }
+  const after = pageObj.get("Contents");
+  const arr = doc.newArray();
+  if (after.isArray()) after.forEach((v) => arr.push(v));
+  else if (!after.isNull()) arr.push(after);
+  for (const stream of layer) {
+    if (renames.size > 0) {
+      let text = stream.readStream().asString();
+      for (const [from, to] of renames) text = text.replaceAll(`/${from} `, `/${to} `);
+      stream.writeStream(text);
+    }
+    arr.push(stream);
+  }
+  pageObj.put("Contents", arr);
+  return result;
 }
 
 /** Убрать распознанный слой, добавленный этой программой. Возвращает число удалённых потоков. */

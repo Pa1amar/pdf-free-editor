@@ -1,3 +1,4 @@
+import type { ScanStyle } from "../core/scan-edit";
 import type { Point, Rect } from "../core/types";
 import type { DocState } from "../worker/pdf.worker";
 import { pdf } from "./pdf";
@@ -245,15 +246,19 @@ export async function addImage(page: number, rect: Rect): Promise<void> {
   }
 }
 
-export function replaceLine(page: number, lineId: number, text: string) {
-  return run(async () => touched(await pdf.replaceLine(page, lineId, text), [page]));
+/** Правка строки. scan — для строки скана: перерисовать слова на скане этим шрифтом (null — только распознанный текст). */
+export function replaceLine(page: number, lineId: number, text: string, scan: ScanStyle | null = null) {
+  return run(async () => touched(await pdf.replaceLine(page, lineId, text, scan), [page]));
 }
 
 // ---------- распознавание и текст ----------
 
 export interface RecognizeOptions {
   pages: number[];
-  lang: string;
+  /** Способ: «ppocr:auto», «ppocr:accurate», «windows:ru» (см. recognitionMethod). */
+  method: string;
+  /** Чем распознаётся — для подписи в ходе распознавания. */
+  engine: string;
   /** Распознать заново страницы, где распознанный текст уже есть. */
   redo: boolean;
 }
@@ -282,13 +287,20 @@ export function recognize(opts: RecognizeOptions): Promise<void | undefined> {
       return;
     }
 
-    set({ ocrProgress: { done: 0, total: todo.length, cancel: false } });
+    set({ ocrProgress: { done: 0, total: todo.length, cancel: false, engine: opts.engine } });
     try {
       const results: Parameters<typeof pdf.applyOcr>[0] = [];
       for (const page of todo) {
         if (get().ocrProgress?.cancel) break;
         const image = await pdf.ocrImage(page);
-        const result = await platform.recognize(image, opts.lang);
+        let result;
+        try {
+          result = await platform.recognize(image, opts.method);
+        } catch (e) {
+          // «Остановить» прерывает страницу на середине — это не ошибка.
+          if (get().ocrProgress?.cancel) break;
+          throw e;
+        }
         results.push({ page, image: { scale: image.scale, originX: image.originX, originY: image.originY }, result });
         set((s) => ({ ocrProgress: s.ocrProgress && { ...s.ocrProgress, done: results.length } }));
       }
@@ -306,12 +318,15 @@ export function recognize(opts: RecognizeOptions): Promise<void | undefined> {
       );
     } finally {
       set({ ocrProgress: null });
+      // Модели распознавания занимают сотни мегабайт — освобождаем, пока они не нужны.
+      if (opts.method.startsWith("ppocr")) void platform.releaseOcr().catch(() => {});
     }
   });
 }
 
 export function cancelRecognize(): void {
   set((s) => ({ ocrProgress: s.ocrProgress && { ...s.ocrProgress, cancel: true } }));
+  void platform.cancelOcr().catch(() => {});
 }
 
 export function showPageText(page = get().currentPage): Promise<void | undefined> {

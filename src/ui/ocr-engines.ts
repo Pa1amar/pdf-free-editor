@@ -1,74 +1,71 @@
 import type { Gpu, OcrCapabilities } from "./platform";
 
 /**
- * Выбор способа распознавания по железу компьютера и установленным модулям.
- * Сейчас есть один движок — встроенный OCR Windows («быстро»). Точный движок на видеокарте
- * (нейросеть ~1 млрд параметров) подключается позже; здесь уже решается, где он уместен.
+ * Выбор способа распознавания.
+ * Точное распознавание — PP-OCRv6 из модуля распознавания: на видеокарте, если она прошла
+ * самопроверку, иначе на процессоре (это решает программа, см. src-tauri/src/ocr_gpu.rs).
+ * Встроенное распознавание Windows — запасной способ: модуль не нужен, но ошибок намного больше
+ * и языки только те, что добавлены в Windows (украинского в офисной Windows обычно нет).
  */
 
-export type OcrMode = "auto" | "fast" | "accurate";
+export type OcrMode = "auto" | "accurate" | "windows";
 
 export const OCR_MODE_NAMES: Record<OcrMode, string> = {
   auto: "Автоматически",
-  fast: "Быстро (Windows)",
-  accurate: "Точно (видеокарта)",
+  accurate: "Точнее (без видеокарты — в несколько раз медленнее)",
+  windows: "Встроенное распознавание Windows",
 };
-
-/** Минимум видеопамяти для точного распознавания с запасом. */
-export const MIN_ACCURATE_VRAM_MB = 6 * 1024;
-
-export interface InstalledEngines {
-  /** Модуль точного распознавания скачан и готов. */
-  accurate: boolean;
-}
 
 export interface EnginePlan {
   /** Что будет работать; null — распознать нельзя (причина в note). */
-  engine: "windows" | null;
-  /** Подсказка пользователю: почему выбран этот способ или чего не хватает. */
+  engine: "ppocr" | "windows" | null;
+  /** Подсказка пользователю: что выбрано или чего не хватает. */
   note: string;
 }
-
-export function suitableGpu(caps: OcrCapabilities): Gpu | null {
-  return (
-    caps.gpus
-      .filter((g) => g.vendor === "nvidia" && g.vram_mb >= MIN_ACCURATE_VRAM_MB)
-      .sort((a, b) => b.vram_mb - a.vram_mb)[0] ?? null
-  );
-}
-
-const gb = (mb: number) => `${Math.round(mb / 1024)} ГБ`;
 
 export const NO_WINDOWS_OCR =
   "В Windows не установлено распознавание текста. Добавьте русский язык: Параметры → Время и язык → Язык и регион.";
 
-export function chooseEngine(caps: OcrCapabilities | null, mode: OcrMode, installed: InstalledEngines): EnginePlan {
+export const NEED_MODULE =
+  "Установите модуль точного распознавания: он читает сканы намного точнее и понимает украинский.";
+
+export function chooseEngine(caps: OcrCapabilities | null, mode: OcrMode): EnginePlan {
   if (!caps) return { engine: null, note: "Распознавание доступно только в программе для Windows." };
-  const gpu = suitableGpu(caps);
+  const hasModule = caps.module !== null;
   const hasWindows = caps.languages.length > 0;
 
-  if (mode === "accurate" && !installed.accurate) {
-    return {
-      engine: null,
-      note: gpu
-        ? `Видеокарта ${gpu.name} (${gb(gpu.vram_mb)}) подходит, но модуль точного распознавания ещё не установлен.`
-        : "Для точного распознавания нужна видеокарта NVIDIA с памятью от 6 ГБ — на этом компьютере её нет.",
-    };
-  }
-  if (!hasWindows) return { engine: null, note: NO_WINDOWS_OCR };
-  if (mode === "fast") return { engine: "windows", note: "Встроенное распознавание Windows: быстро, без интернета." };
-
-  // auto
-  if (gpu && !installed.accurate) {
+  if (mode === "windows") {
+    if (!hasWindows) return { engine: null, note: NO_WINDOWS_OCR };
     return {
       engine: "windows",
-      note: `Сейчас — распознавание Windows. Видеокарта ${gpu.name} (${gb(gpu.vram_mb)}) подойдёт для точного распознавания, когда модуль будет установлен.`,
+      note: "Быстро, но ошибается заметно чаще. Украинский — только если он добавлен в языки Windows.",
     };
   }
-  return {
-    engine: "windows",
-    note: "Распознавание Windows: подходящей видеокарты для точного распознавания на этом компьютере нет.",
-  };
+  if (hasModule) {
+    return {
+      engine: "ppocr",
+      note:
+        mode === "accurate"
+          ? "Точные модели и без видеокарты. Русский, украинский, английский."
+          : "Точное распознавание: русский, украинский, английский.",
+    };
+  }
+  if (mode === "auto" && hasWindows) {
+    return { engine: "windows", note: `Сейчас будет встроенное распознавание Windows. ${NEED_MODULE}` };
+  }
+  return { engine: null, note: NEED_MODULE };
+}
+
+/** Способ распознавания для программы: «ppocr:auto», «ppocr:accurate», «windows:ru»; null — нельзя. */
+export function recognitionMethod(plan: EnginePlan, mode: OcrMode, lang: string | null): string | null {
+  if (plan.engine === "ppocr") return `ppocr:${mode === "accurate" ? "accurate" : "auto"}`;
+  if (plan.engine === "windows" && lang) return `windows:${lang}`;
+  return null;
+}
+
+/** Видеокарта с наибольшей собственной памятью — её программа и проверяет для распознавания. */
+export function mainGpu(caps: OcrCapabilities): Gpu | null {
+  return [...caps.gpus].sort((a, b) => b.vram_mb - a.vram_mb)[0] ?? null;
 }
 
 const LANGUAGE_NAMES: Record<string, string> = {
@@ -85,7 +82,12 @@ export function languageName(tag: string): string {
   return LANGUAGE_NAMES[tag.split("-")[0].toLowerCase()] ?? tag;
 }
 
-/** Русский, если есть; иначе первый доступный. */
+/** Украинский или русский, если есть; иначе первый доступный. */
 export function defaultLanguage(languages: string[]): string | null {
-  return languages.find((l) => l.toLowerCase().startsWith("ru")) ?? languages[0] ?? null;
+  return (
+    languages.find((l) => l.toLowerCase().startsWith("uk")) ??
+    languages.find((l) => l.toLowerCase().startsWith("ru")) ??
+    languages[0] ??
+    null
+  );
 }
